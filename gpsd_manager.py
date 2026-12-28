@@ -30,7 +30,7 @@ from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 
-__version__ = "1.0.0"  # shown in the title bar: raise it with every release
+__version__ = "1.0.1"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
