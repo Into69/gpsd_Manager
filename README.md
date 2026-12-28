@@ -4,6 +4,7 @@ A web-based management interface for a local [gpsd](https://gpsd.io/) instance, 
 
 ## Features
 
+- **Health** - One sentence on whether everything works and what to do if not, also at `/api/health`
 - **Service Control** - Start, stop, and restart gpsd via systemctl
 - **Live GPS Data** - Real-time position, altitude, speed, heading, satellite count, SNR, and DOP values (updates every second)
 - **Device Management** - Scan for available serial/USB GPS devices and configure them as sources
@@ -137,6 +138,7 @@ Only what the receiver states, otherwise the field is empty:
 gpsd_manager.py      - Application (FastAPI server + gpsd management logic)
 mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
 gps_time.py          - UTC from the GPS time of week
+health.py            - The health summary
 storage.py           - Where settings and data are kept
 deploy/              - systemd service, sudo rule and install script
 tests/               - Tests: pip install pytest, then run pytest

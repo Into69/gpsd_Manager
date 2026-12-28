@@ -156,6 +156,33 @@ async function serviceAction(action) {
 }
 
 // ---------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------
+async function refreshHealth() {
+    let data;
+    try {
+        data = await api('GET', 'health');
+    } catch (e) {
+        data = { status: 'error', message: 'gpsd Manager does not answer. Check that it is running.' };
+    }
+    const look = { ok: ['badge-green', 'OK'], warning: ['badge-yellow', 'Note'], error: ['badge-red', 'Problem'] };
+    const [cls, label] = look[data.status] || ['badge-gray', '--'];
+    const badge = document.getElementById('health-badge');
+    badge.className = 'badge ' + cls;
+    badge.textContent = label;
+    setText('health-message', data.message);
+
+    const names = {
+        converter_running: 'Converter', receiver_connected: 'Receiver', fix: 'Position',
+        time_trusted: 'Time', gpsd_running: 'gpsd', gpsd_receiving: 'gpsd has position',
+    };
+    document.getElementById('health-checks').innerHTML = Object.entries(names)
+        .filter(([key]) => data[key] === true || data[key] === false)
+        .map(([key, name]) => `<span class="badge ${data[key] ? 'badge-green' : 'badge-red'}">${data[key] ? '✓' : '✗'} ${name}</span>`)
+        .join('');
+}
+
+// ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
 async function loadOptions() {
@@ -1056,6 +1083,7 @@ async function init() {
     const startup = await api('GET', 'startup');
     configuredDevices = startup.configured_devices || [];
     checkStartup();
+    refreshHealth();
     refreshStatus();
     loadOptions();
     scanDevices();
@@ -1072,6 +1100,7 @@ async function init() {
 }
 init();
 
+setInterval(refreshHealth, 5000);
 setInterval(refreshStatus, 15000);
 setInterval(refreshMCodeStatus, 15000);
 setInterval(tickStaleness, 1000);

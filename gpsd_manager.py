@@ -23,6 +23,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+import health
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 
@@ -757,6 +758,11 @@ class MCODEConverterManager:
         return "".join(f"{datetime.fromtimestamp(received, timezone.utc):%Y-%m-%dT%H:%M:%S.%f}"[:-4] + f"Z {line}\n"
                        for _, received, line in list(self.raw_lines))
 
+    def line_age_s(self) -> float | None:
+        """Seconds since the receiver's last line."""
+        lines = self.raw_lines
+        return time.monotonic() - lines[-1][0] if lines else None
+
     def _log_converter_output(self, process: subprocess.Popen, last_lines: deque):
         """Read and log converter subprocess stderr output."""
         for line in process.stderr:
@@ -1279,6 +1285,13 @@ def api_status():
     """Get current gpsd status."""
     status = manager.get_status()
     return asdict(status)
+
+
+@app.get("/api/health")
+def api_health():
+    """Whether everything works, and if not, what to do about it."""
+    return health.summarise(converter_manager.get_status(), gps_stream.snapshot(),
+                            manager.service_state() if IS_LINUX else None, converter_manager.line_age_s())
 
 
 @app.get("/api/gps")

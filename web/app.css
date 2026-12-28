@@ -120,6 +120,8 @@ header h1 { font-size: 1.25rem; font-weight: 600; }
     transition: background 0.15s;
 }
 a.btn { text-decoration: none; }
+.health-message { font-size: 0.9375rem; }
+.health-checks { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
 .btn:hover { background: var(--border); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-green { border-color: #166534; background: #052e16; color: var(--green); }
