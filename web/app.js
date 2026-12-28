@@ -1065,6 +1065,41 @@ async function loadManualPosition() {
     }
 }
 
+let average = null;
+
+async function toggleAverage() {
+    const minutes = average && average.running ? 0 : Number(document.getElementById('average-minutes').value);
+    const data = await api('POST', 'gps/average', { minutes });
+    toast(data.message, data.success ? 'success' : 'error');
+    refreshAverage();
+}
+
+async function refreshAverage() {
+    average = await api('GET', 'gps/average');
+    const result = average.result;
+    document.getElementById('average-btn').textContent = average.running ? 'Stop Averaging' : 'Average Receiver Position';
+    document.getElementById('average-use-btn').style.display = result && !average.running ? '' : 'none';
+    let text = '';
+    if (average.running) {
+        text = `Averaging: ${Math.floor(average.elapsed_s / 60)} of ${Math.round(average.duration_s / 60)} min, ${average.count} positions. `;
+    } else if (average.duration_s && !result) {
+        text = 'No position was received while averaging.';
+    }
+    if (result) {
+        text += `${result.lat.toFixed(7)}, ${result.lon.toFixed(7)}, ${fmt(result.alt, 'm', 1)}; 95 % within ${result.spread_m.toFixed(1)} m (${average.count} positions).`;
+        if (result.moved) text += ' The receiver seems to have been moved: do not use this.';
+    }
+    setText('average-status', text);
+}
+
+function useAverage() {
+    const result = average.result;
+    document.getElementById('manual-lat').value = result.lat;
+    document.getElementById('manual-lon').value = result.lon;
+    if (result.alt !== null) document.getElementById('manual-alt').value = result.alt;
+    toast('Average filled in. Click Set Position to use it.');
+}
+
 // ---------------------------------------------------------------------------
 // Logs
 // ---------------------------------------------------------------------------
@@ -1089,6 +1124,7 @@ async function init() {
     scanDevices();
     scanMCodePorts().then(loadMCodeConfig);
     loadManualPosition();
+    refreshAverage();
     refreshMCodeStatus();
     connectGpsWs();
 
@@ -1104,3 +1140,4 @@ setInterval(refreshHealth, 5000);
 setInterval(refreshStatus, 15000);
 setInterval(refreshMCodeStatus, 15000);
 setInterval(tickStaleness, 1000);
+setInterval(() => { if (average && average.running) refreshAverage(); }, 2000);

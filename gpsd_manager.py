@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 import health
+from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 
@@ -1207,6 +1208,7 @@ class GpsdStream:
 manager = GpsdManager()
 converter_manager = MCODEConverterManager()
 gps_stream = GpsdStream()
+position_average = PositionAverage()
 startup_report: dict = {}
 
 
@@ -1244,6 +1246,30 @@ def run_startup_checks() -> dict:
     return report
 
 
+def sample_position():
+    """Give the current position, from the converter or else from gpsd, to the average."""
+    snapshot = gps_stream.snapshot()
+    parsed = snapshot["receiver"]
+    if parsed:
+        if parsed.get("has_fix"):  # a position entered by hand has no such entry
+            position_average.add(snapshot["gps_time"]["utc"], parsed["lat"], parsed["lon"], parsed["alt"])
+    elif snapshot["connected"] and (snapshot["fix_age_s"] or 99) < 3 and snapshot["lat"] is not None \
+            and converter_manager.wanted_mode() != "manual":
+        # The manual position is sent as height above sea level
+        alt = snapshot["alt_msl"] if snapshot["alt_msl"] is not None else snapshot["alt"]
+        position_average.add(snapshot["time"], snapshot["lat"], snapshot["lon"], alt)
+
+
+async def feed_average():
+    while True:
+        if position_average.running:
+            try:
+                sample_position()
+            except Exception:
+                logger.exception("Position not added to the average")
+        await asyncio.sleep(0.5)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global startup_report
@@ -1251,8 +1277,10 @@ async def lifespan(app: FastAPI):
     startup_report = await asyncio.to_thread(run_startup_checks)
     await gps_stream.start()
     network_time_task = asyncio.create_task(gps_stream.watch_network_time())
+    average_task = asyncio.create_task(feed_average())
     yield
     network_time_task.cancel()
+    average_task.cancel()
     await gps_stream.stop()
     await asyncio.to_thread(converter_manager.shutdown)
 
@@ -1495,6 +1523,27 @@ async def api_set_manual_position(request: Request):
     else:
         ok, msg = await asyncio.to_thread(converter_manager.set_manual_position, position)
     return {"success": ok, "message": msg, "position": manager.manual_position}
+
+
+@app.get("/api/gps/average")
+async def api_average():
+    """Progress and result of the position average."""
+    return position_average.status()
+
+
+@app.post("/api/gps/average")
+async def api_start_average(request: Request):
+    """Start averaging for some minutes, or stop with 0. What was collected by then stays."""
+    minutes = (await request.json()).get("minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 <= minutes <= 1440:
+        return {"success": False, "message": "Choose between 1 minute and 24 hours"}
+    if minutes == 0:
+        position_average.cancel()
+        return {"success": True, "message": "Averaging stopped"}
+    if converter_manager.wanted_mode() == "manual":
+        return {"success": False, "message": "Clear the manual position first, to use the receiver"}
+    position_average.start(minutes)
+    return {"success": True, "message": "Averaging started. Keep the receiver where it is."}
 
 
 if __name__ == "__main__":

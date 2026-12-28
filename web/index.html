@@ -233,6 +233,17 @@
                 <button class="btn btn-blue" onclick="setManualPosition()">Set Position</button>
                 <button class="btn btn-red" onclick="clearManualPosition()">Clear</button>
             </div>
+            <div class="btn-group" title="For a fixed installation: averages the receiver's position. Longer is better, 10 minutes or more.">
+                <select id="average-minutes">
+                    <option value="2">2 minutes</option>
+                    <option value="10" selected>10 minutes</option>
+                    <option value="60">1 hour</option>
+                    <option value="720">12 hours</option>
+                </select>
+                <button class="btn" id="average-btn" onclick="toggleAverage()">Average Receiver Position</button>
+                <button class="btn" id="average-use-btn" onclick="useAverage()" style="display:none;">Fill In Average</button>
+            </div>
+            <div id="average-status" style="margin-top:0.5rem; font-size:0.8125rem; color:var(--text-dim);"></div>
             <div id="manual-position-status" style="margin-top:0.5rem; font-size:0.8125rem; color:var(--text-dim);"></div>
         </div>
 

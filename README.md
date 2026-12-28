@@ -85,6 +85,10 @@ Settings are in `~/.config/gpsd-manager/` (Windows: `%APPDATA%\gpsd-manager\`).
 
 `/tmp/mcode_debug.json` (Windows: `%TEMP%`) holds the latest data, replaced with every set that arrives. Other programs read it: `serial_data_buffer` has the receiver's lines as received, newest last.
 
+### Average position
+
+For a fixed installation, *Average Receiver Position* under *Manual GPS Position* averages the position over 2 minutes to 12 hours. *Fill In Average* then puts it in the form, and *Set Position* uses it. The spread shown says how much the positions varied, not how far the average is from the truth: errors of a few metres can last for hours.
+
 ### Date and time
 
 gpsd gets the receiver's own time, in UTC. MCODE receivers send the GPS time of week but **not which week it is**. The page and `/api/gps` (`gps_time.week_source`) tell where the week comes from:
@@ -138,6 +142,7 @@ Only what the receiver states, otherwise the field is empty:
 gpsd_manager.py      - Application (FastAPI server + gpsd management logic)
 mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
 gps_time.py          - UTC from the GPS time of week
+average.py           - Average position
 health.py            - The health summary
 storage.py           - Where settings and data are kept
 deploy/              - systemd service, sudo rule and install script
