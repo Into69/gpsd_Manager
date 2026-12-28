@@ -14,9 +14,8 @@ The GPSD Manager now has full Windows support for the MCODE GPS converter.
 - Dropdown in web UI auto-populates with available ports
 - "Rescan" button to refresh the list
 
-### Output Methods
-- **Windows**: Writes NMEA sentences to `%TEMP%\mcode_output.txt`
-- **Linux**: Writes to FIFO at `/tmp/gpsd-manager/mcode.fifo` (for gpsd integration)
+### Output
+- NMEA sentences on TCP port 2948 of this computer, on Windows and Linux alike
 
 ### Web UI Improvements
 - Dynamic port selection dropdown (no hardcoded ports)
@@ -49,12 +48,7 @@ Open browser to `http://localhost:8000`
    - Click **Enable**
 
 ### Using the Output
-The converter outputs NMEA to: `C:\Users\YourUser\AppData\Local\Temp\mcode_output.txt`
-
-You can:
-- Monitor the file in real-time (use `tail -f` in WSL, or tail.exe)
-- Use with other GPS/mapping software that accepts NMEA input
-- Parse programmatically for your own applications
+The converter offers NMEA on `tcp://127.0.0.1:2948`. Connect GPS or mapping software that accepts NMEA over TCP, or your own program.
 
 ## Features Working on Both Platforms
 
@@ -71,20 +65,17 @@ You can:
 | Feature | Windows | Linux |
 |---------|---------|-------|
 | Device Discovery | Windows Registry + COM probing | udevadm |
-| Output Method | Text file | FIFO |
 | Service Control | Manual start/stop | systemctl |
 | Config File | Not used | /etc/default/gpsd |
 
 ## Limitations on Windows
 
 - No systemd service control (gpsd integration not available natively)
-- Output is to a regular file instead of FIFO
 - Device discovery is simpler (just COM port enumeration)
 
 ## Advantages on Windows
 
 - No gpsd dependency required
 - Can run standalone
-- Simple text file output easy to integrate
 - USB driver support via Windows native drivers
 - Works in WSL2 as well (set port to `/dev/ttyUSB0` etc)

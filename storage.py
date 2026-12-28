@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import tempfile
 from pathlib import Path
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -39,3 +40,16 @@ def write_json(path: Path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(temp, path)
+
+
+def take_over(path: Path, old_name: str):
+    """Copy a setting from the temp folder, where older versions kept it, unless `path` exists."""
+    old = Path(tempfile.gettempdir()) / old_name
+    try:
+        if path.exists() or (not IS_WINDOWS and old.stat().st_uid != os.getuid()):
+            return  # everyone can put files there: only trust our own
+        data = read_json(old)
+        if data is not None:
+            write_json(path, data)
+    except OSError:
+        pass

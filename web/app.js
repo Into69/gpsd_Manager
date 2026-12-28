@@ -226,7 +226,7 @@ async function applyDevices() {
     const checked = [...document.querySelectorAll('.device-checkbox:checked')].map(c => c.value);
 
     // Allow empty selection only if custom GPS is enabled
-    const isMCodeEnabled = document.getElementById('mcode-status')?.textContent?.includes('Enabled');
+    const isMCodeEnabled = converterWanted;
 
     if (checked.length === 0 && !isMCodeEnabled) {
         toast('No devices selected. Enable custom GPS to use no devices.', 'error');
@@ -609,9 +609,15 @@ async function loadMCodeConfig() {
         const baudrateSelect = document.getElementById('mcode-baudrate');
         const parserSelect = document.getElementById('mcode-parser-type');
 
-        // Set saved values
+        // Set saved values. The port may be missing from the list, as when it is unplugged.
         if (data.serial_port) {
-            portSelect.value = data.serial_port;
+            const listed = [...portSelect.options].find(
+                o => o.value === data.serial_device || o.value === data.serial_port);
+            if (listed) {
+                portSelect.value = listed.value;
+            } else {
+                portSelect.add(new Option(data.serial_port, data.serial_port, true, true));
+            }
         }
         if (data.baudrate) {
             baudrateSelect.value = data.baudrate;
@@ -638,6 +644,8 @@ async function saveConverterConfig() {
     }
 }
 
+let converterWanted = false;  // the user has switched it on, whether or not it runs right now
+
 async function refreshMCodeStatus() {
     const data = await api('GET', 'converter/status');
     const statusEl = document.getElementById('mcode-status');
@@ -656,9 +664,17 @@ async function refreshMCodeStatus() {
         platformEl.textContent = data.platform;
     }
 
+    converterWanted = Boolean(data.wanted);
+    statusEl.title = data.detail || '';
+
     if (data.running) {
-        statusEl.className = 'badge badge-green';
-        statusEl.textContent = 'Enabled';
+        const labels = {
+            receiving: 'Enabled', manual: 'Manual position',
+            waiting: 'Waiting for the receiver', starting: 'Starting',
+        };
+        const working = data.state === 'receiving' || data.state === 'manual';
+        statusEl.className = 'badge ' + (working ? 'badge-green' : 'badge-yellow');
+        statusEl.textContent = labels[data.state] || data.state;
         startBtn.disabled = true;
         stopBtn.disabled = false;
         document.getElementById('mcode-parser-type').disabled = true;
@@ -851,10 +867,10 @@ async function refreshMCodeStatus() {
             addBtn.style.display = 'none';
         }
     } else {
-        statusEl.className = 'badge badge-red';
-        statusEl.textContent = 'Disabled';
+        statusEl.className = 'badge ' + (data.wanted ? 'badge-yellow' : 'badge-red');
+        statusEl.textContent = data.wanted ? 'Restarting' : 'Disabled';
         startBtn.disabled = false;
-        stopBtn.disabled = true;
+        stopBtn.disabled = !data.wanted;
         document.getElementById('mcode-parser-type').disabled = false;
         addBtn.disabled = true;
         addBtn.style.display = 'none';
@@ -901,6 +917,7 @@ async function startMCodeConverter() {
         const data = await api('POST', 'converter/start', { port, baudrate });
         toast(data.message, data.success ? 'success' : 'error');
         setTimeout(refreshMCodeStatus, 500);
+        loadManualPosition();
     } finally {
         btn.disabled = false;
         btn.textContent = original;
@@ -921,6 +938,7 @@ async function stopMCodeConverter() {
         const data = await api('POST', 'converter/stop');
         toast(data.message, data.success ? 'success' : 'error');
         setTimeout(refreshMCodeStatus, 500);
+        loadManualPosition();
     } finally {
         btn.disabled = false;
         btn.textContent = original;
@@ -977,19 +995,9 @@ async function setManualPosition() {
     const position = { lat, lon, alt, speed_ms, timestamp: new Date().toISOString() };
 
     try {
-        // Stop serial converter if running
-        await api('POST', 'converter/stop', {});
-
-        // Clear all configured devices first
-        await api('POST', 'devices', { devices: [] });
-
-        // Save position and start converter (this will add TCP to GPSD)
-        await api('POST', 'gps/manual-position', { position });
-
-        document.getElementById('manual-position-status').innerHTML =
-            `<span style="color:var(--green);">✓ Position set: ${lat.toFixed(6)}, ${lon.toFixed(6)}, ${alt.toFixed(1)}m (TCP mode)</span>`;
-
-        toast('Manual position active - converter running on TCP port 2948', 'success');
+        const data = await api('POST', 'gps/manual-position', { position });
+        toast(data.message, data.success ? 'success' : 'error');
+        await loadManualPosition();
 
         // Refresh converter status to show it's running
         await refreshMCodeStatus();
@@ -1000,13 +1008,15 @@ async function setManualPosition() {
 
 async function clearManualPosition() {
     try {
-        await api('POST', 'gps/manual-position', { position: null });
+        const data = await api('POST', 'gps/manual-position', { position: null });
+        toast(data.message, data.success ? 'success' : 'error');
+        if (data.position) return;  // not cleared
 
         document.getElementById('manual-lat').value = '';
         document.getElementById('manual-lon').value = '';
         document.getElementById('manual-alt').value = '';
         document.getElementById('manual-position-status').innerHTML = '';
-        toast('Manual position cleared', 'success');
+        await refreshMCodeStatus();
     } catch (e) {
         toast('Failed to clear position', 'error');
     }
@@ -1021,7 +1031,7 @@ async function loadManualPosition() {
             document.getElementById('manual-lon').value = position.lon;
             document.getElementById('manual-alt').value = position.alt;
             document.getElementById('manual-position-status').innerHTML =
-                `<span style="color:var(--green);">✓ Position set: ${position.lat.toFixed(6)}, ${position.lon.toFixed(6)}, ${position.alt.toFixed(1)}m</span>`;
+                `<span style="color:${data.active ? 'var(--green)' : 'var(--text-dim)'};">${data.active ? '✓ Position in use' : 'Saved, not in use'}: ${position.lat.toFixed(6)}, ${position.lon.toFixed(6)}, ${position.alt.toFixed(1)}m</span>`;
         }
     } catch (e) {
         // Ignore errors loading position
@@ -1049,8 +1059,7 @@ async function init() {
     refreshStatus();
     loadOptions();
     scanDevices();
-    scanMCodePorts();
-    loadMCodeConfig();
+    scanMCodePorts().then(loadMCodeConfig);
     loadManualPosition();
     refreshMCodeStatus();
     connectGpsWs();

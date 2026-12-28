@@ -41,6 +41,14 @@ python gpsd_manager.py
 
 Open the displayed URL (default: `http://0.0.0.0:8000`) in a browser.
 
+### As a service, started at boot (Linux)
+
+```bash
+bash deploy/install.sh
+```
+
+Run it as your normal user, with the packages of `requirements.txt` installed (in `.venv`, for example). It adds a systemd service and a sudo rule that allows starting, stopping, restarting and checking gpsd and writing `/etc/default/gpsd`, and nothing else. Existing files that differ are kept in `/var/backups/gpsd-manager/`. The log: `journalctl -u gpsd-manager`.
+
 ## Configuration
 
 The app reads and writes gpsd configuration from `/etc/default/gpsd`. Writing to this file requires appropriate permissions (root or passwordless sudo).
@@ -50,44 +58,31 @@ The app reads and writes gpsd configuration from `/etc/default/gpsd`. Writing to
 For GPS receivers that output proprietary MCODE format (not standard NMEA):
 
 ### How it works
-- Reads raw MCODE sentences from a serial GPS device
-- Converts them to standard NMEA sentences (GGA for position, RMC for speed/time)
-- On Linux: Outputs to a FIFO that gpsd can read from
-- On Windows: Outputs to a file in the temp directory
-- Seamless integration with the rest of gpsd_manager
-- Automatically sends `mcode atak enable` command on startup
+- Switches the receiver's messages on (`mcode atak enable` or `gps print enable`) and reads them from the serial port
+- Converts them to standard NMEA sentences (GGA for position, RMC for date and time)
+- Offers them on TCP port 2948 of this computer (`tcp://127.0.0.1:2948`), for gpsd or any other program that reads NMEA over TCP
 
-### Usage (Linux)
-1. Connect your MCODE GPS device to a USB port
-2. Identify the serial port (e.g., `/dev/ttyUSB0`)
-3. Use the web UI or API:
-   ```bash
-   POST /api/converter/start
-   {"port": "/dev/ttyUSB0", "baudrate": 9600}
-   ```
-4. The FIFO path will be `/tmp/gpsd-manager/mcode.fifo`
-5. Add this to gpsd's devices and restart gpsd
+### Usage
+1. Connect the receiver to a USB port
+2. In *Custom GPS Receiver* choose the serial port, baud rate and data format, and click **Enable**
+3. On Linux gpsd is set up to read from the converter, and the data appears under *GPSD Information*. gpsd itself does not run on Windows; the converter does.
 
-### Usage (Windows)
-1. Connect your MCODE GPS device to a USB port
-2. Identify the COM port (e.g., `COM3`) — Windows will assign it automatically
-3. Open the web UI at `http://localhost:8000`
-4. In the "Custom GPS Receiver (MCODE)" section:
-   - Click **Rescan** to populate COM ports
-   - Select your device from the dropdown
-   - Select the correct baud rate
-   - Click **Enable**
-5. NMEA output will be written to `%TEMP%\mcode_output.txt` (typically `C:\Users\YourUser\AppData\Local\Temp\mcode_output.txt`)
-6. You can use this file with other GPS applications or analysis tools
+Or with the API:
+```bash
+curl -X POST -H 'Content-Type: application/json' http://localhost:8000/api/converter/start \
+     -d '{"port": "/dev/ttyACM0", "baudrate": 9600}'
+```
 
-### NMEA Integration with GPSD (Linux)
-The converter can automatically feed data into the running gpsd instance:
+### After a restart or a lost connection
+- What was enabled, the converter or a manual position, starts again with gpsd Manager. **Disable** keeps it off.
+- If the receiver is unplugged or silent, the page shows *Waiting for the receiver*. The port is tried again after 1 to 30 seconds.
+- On Linux the port is saved under its `/dev/serial/by-id/` name, as `ttyACM0` can become `ttyACM1`.
+- gpsd does not connect again by itself after the converter has restarted, and it ends if it starts before the converter. gpsd Manager then restarts it, but not if it is already receiving or was stopped.
+- A manual position replaces all of gpsd's devices while it is in use. They return when it is cleared.
 
-1. **Enable the converter** via the web UI
-2. Click **Add to GPSD** button
-3. The converter device is added to `/etc/default/gpsd`
-4. GPSD service is restarted
-5. Real-time GPS data appears in the main "GPS Information" panel
+Settings are in `~/.config/gpsd-manager/` (Windows: `%APPDATA%\gpsd-manager\`).
+
+`/tmp/mcode_debug.json` (Windows: `%TEMP%`) holds the latest data, replaced with every set that arrives. Other programs read it: `serial_data_buffer` has the receiver's lines as received, newest last.
 
 ### Date and time
 
@@ -132,17 +127,6 @@ Only what the receiver states, otherwise the field is empty:
 - **Accuracy** in metres is in `/api/gps` as `h_accuracy_m`. NMEA has no field for it that gpsd passes on.
 - **No fix** is sent as such (GGA quality 0, RMC status `V`), without a position.
 
-### On Windows
-- Converter outputs NMEA to file at `%TEMP%\mcode_output.txt`
-- Can be read by other GPS applications
-- For gpsd integration on Windows, run gpsd on WSL or a Linux system and point it to a network socket or shared file
-
-### File Output Paths
-- **Linux/WSL**: `/tmp/mcode_nmea.txt`
-- **Windows**: `%TEMP%\mcode_output.txt`
-
-Both files are world-readable and updated in real-time as data arrives.
-
 ## Project Structure
 
 ```
@@ -150,6 +134,7 @@ gpsd_manager.py      - Application (FastAPI server + gpsd management logic)
 mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
 gps_time.py          - UTC from the GPS time of week
 storage.py           - Where settings and data are kept
+deploy/              - systemd service, sudo rule and install script
 tests/               - Tests: pip install pytest, then run pytest
 web/index.html       - Web interface (single-page, self-contained)
 requirements.txt     - Python dependencies

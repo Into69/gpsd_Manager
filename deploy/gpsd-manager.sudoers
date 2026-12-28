@@ -1,0 +1,2 @@
+# Installed by deploy/install.sh. Lets gpsd Manager control gpsd, and nothing else.
+@USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl start gpsd, /usr/bin/systemctl stop gpsd, /usr/bin/systemctl restart gpsd, /usr/bin/systemctl status gpsd, /usr/bin/tee /etc/default/gpsd

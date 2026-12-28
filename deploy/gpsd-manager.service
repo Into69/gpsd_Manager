@@ -1,0 +1,19 @@
+# Installed by deploy/install.sh, which fills in the @...@ parts.
+[Unit]
+Description=gpsd Manager
+After=network.target
+
+[Service]
+User=@USER@
+# dialout: serial ports
+SupplementaryGroups=dialout
+WorkingDirectory=@APP@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PYTHON@ -m uvicorn gpsd_manager:app --host 0.0.0.0 --port 8000 --log-level warning
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+# Do not add PrivateTmp (other programs read /tmp/mcode_debug.json) or NoNewPrivileges (it stops sudo).
+
+[Install]
+WantedBy=multi-user.target

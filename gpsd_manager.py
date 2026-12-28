@@ -10,9 +10,9 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from gps_time import describe, network_time_synced, parse_utc
-from storage import debug_file, read_json
+from storage import config_dir, debug_file, read_json, take_over, write_json
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -73,12 +73,14 @@ class GpsdManager:
 
     GPSD_CONF_PATH = "/etc/default/gpsd"
     GPSD_SYSTEMD_SERVICE = "gpsd"
-    MANUAL_POSITION_FILE = str(Path(tempfile.gettempdir()) / "manual_gps_position.json")
+    MANUAL_POSITION_FILE = config_dir() / "manual_position.json"
+    OLD_POSITION_NAME = "manual_gps_position.json"  # in the temp folder, until December 2026
 
     def __init__(self):
         self.errors: list[str] = []
         self.options: dict = {k: dict(v) for k, v in self.GPSD_DEFAULT_OPTIONS.items()}
         self.manual_position: dict | None = None
+        self._config_lock = threading.Lock()  # the API runs in several threads
         self._load_config()
         self._load_manual_position()
 
@@ -130,24 +132,26 @@ class GpsdManager:
 
     def _load_manual_position(self):
         """Load saved manual GPS position."""
-        try:
-            config_path = Path(self.MANUAL_POSITION_FILE)
-            if config_path.exists():
-                data = json.loads(config_path.read_text())
-                self.manual_position = data
-        except Exception:
-            pass
+        take_over(self.MANUAL_POSITION_FILE, self.OLD_POSITION_NAME)
+        position = read_json(self.MANUAL_POSITION_FILE)
+        self.manual_position = position if check_position(position) is None else None
 
-    def _save_manual_position(self, position: dict | None):
-        """Save manual GPS position."""
+    def save_manual_position(self, position: dict | None) -> tuple[bool, str]:
+        """Save manual GPS position, None for none."""
         try:
-            if position is None:
-                Path(self.MANUAL_POSITION_FILE).unlink(missing_ok=True)
-            else:
-                Path(self.MANUAL_POSITION_FILE).write_text(json.dumps(position, indent=2))
-            self.manual_position = position
-        except Exception:
-            pass
+            write_json(self.MANUAL_POSITION_FILE, position)
+        except OSError as e:
+            return False, f"Position not saved: {e}"
+        self.manual_position = position
+        return True, "Position saved"
+
+    def service_state(self) -> str:
+        """As systemd says: active, inactive (stopped), failed (ended by itself) and others."""
+        return self._run(["systemctl", "is-active", self.GPSD_SYSTEMD_SERVICE]).stdout.strip()
+
+    def is_active(self) -> bool:
+        """Whether the gpsd service runs."""
+        return self.service_state() == "active"
 
     def sync_options_from_running(self):
         """Read the running gpsd process's command line and sync options to match."""
@@ -227,8 +231,7 @@ class GpsdManager:
         if perm_issues:
             self.errors.extend(perm_issues)
 
-        result = self._run(["systemctl", "is-active", self.GPSD_SYSTEMD_SERVICE])
-        status.running = result.returncode == 0 and result.stdout.strip() == "active"
+        status.running = self.is_active()
 
         if status.running:
             result = self._run(["systemctl", "show", self.GPSD_SYSTEMD_SERVICE, "--property=MainPID"])
@@ -507,6 +510,10 @@ class GpsdManager:
 
     def _write_config(self, devices: list[str] | None = None) -> tuple[bool, str]:
         """Write the current options and devices to /etc/default/gpsd."""
+        with self._config_lock:
+            return self._write_config_locked(devices)
+
+    def _write_config_locked(self, devices: list[str] | None) -> tuple[bool, str]:
         conf = Path(self.GPSD_CONF_PATH)
 
         active_flags = [f for f, v in self.options.items() if v["enabled"]]
@@ -582,361 +589,387 @@ class GpsdManager:
 # MCODE converter management
 # ---------------------------------------------------------------------------
 
-class MCODEConverterManager:
-    """Manage MCODE to NMEA converter subprocess."""
+CONVERTER_DEVICE = "tcp://127.0.0.1:2948"
 
-    CONFIG_FILE = str(Path(tempfile.gettempdir()) / "mcode_converter_config.json")
+
+def stable_port_name(port: str) -> str:
+    """The /dev/serial/by-id/ name of a port: ttyACM0 can be ttyACM1 after the next start."""
+    try:
+        for link in sorted(Path("/dev/serial/by-id").iterdir()):
+            if os.path.realpath(link) == os.path.realpath(port):
+                return str(link)
+    except OSError:
+        pass
+    return port
+
+
+def check_position(position) -> str | None:
+    """What is wrong with a position entered by hand, or None."""
+    limits = {"lat": 90, "lon": 180, "alt": 100000}
+    if not isinstance(position, dict):
+        return "Position missing"
+    for key, limit in limits.items():
+        value = position.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not abs(value) <= limit:
+            return f"Invalid value for {key}"
+    return None
+
+
+class MCODEConverterManager:
+    """Runs the converter as a subprocess and keeps it running for as long as the user wants it."""
+
+    CONFIG_FILE = config_dir() / "converter.json"
+    OLD_CONFIG_NAME = "mcode_converter_config.json"  # in the temp folder, until December 2026
+    MAX_PAUSE_S = 30
+    GPSD_CONNECT_S = 3  # gpsd gets this long to connect by itself
+    GPSD_RETRY_S = 15  # longer than systemd's limit of 5 starts in 10 s
+    GPSD_TRIES = 3
 
     def __init__(self):
         self.process: subprocess.Popen | None = None
-        self.device_path: str | None = None
+        self.process_mode: str | None = None  # "serial" or "manual"
+        self.converter_state: dict = {}  # what the converter last reported
         self.errors: list[str] = []
-        self.last_mcode_raw: str | None = None
-        self.last_mcode_parsed: dict | None = None
-        self.last_nmea_gga: str | None = None
-        self.last_nmea_rmc: str | None = None
         self.serial_port: str = "/dev/ttyUSB0"
         self.baudrate: int = 9600
         self.parser_type: str = "mcode"
         self.add_to_gpsd_on_start: bool = False
-        self._setup_output_path()
+        # What the user wants, whether or not it runs at the moment. The manual position goes first.
+        self.serial_wanted: bool = False
+        self.manual_wanted: bool = False
+        self.other_devices: list[str] | None = None  # gpsd's devices, set aside for a manual position
+        self.output_path = CONVERTER_DEVICE
+        self.output_mode = "tcp"
+        self._lock = threading.RLock()  # held while starting and stopping
+        self._closing = threading.Event()
+        self._supervisor: threading.Thread | None = None
+        self._gpsd_check_at: float | None = None
+        self._gpsd_tries = 0
         self._load_config()
+
+    # --- Settings ---
 
     def _load_config(self):
         """Load saved converter configuration."""
-        try:
-            config_path = Path(self.CONFIG_FILE)
-            if config_path.exists():
-                data = json.loads(config_path.read_text())
-                self.serial_port = data.get("serial_port", self.serial_port)
-                self.baudrate = data.get("baudrate", self.baudrate)
-                self.parser_type = data.get("parser_type", self.parser_type)
-                self.add_to_gpsd_on_start = data.get("add_to_gpsd_on_start", False)
-        except Exception:
-            pass
+        take_over(self.CONFIG_FILE, self.OLD_CONFIG_NAME)
+        data = read_json(self.CONFIG_FILE)
+        if not isinstance(data, dict):
+            return
+        self.serial_port = data.get("serial_port", self.serial_port)
+        self.baudrate = data.get("baudrate", self.baudrate)
+        self.parser_type = data.get("parser_type", self.parser_type)
+        self.add_to_gpsd_on_start = data.get("add_to_gpsd_on_start", False)
+        self.serial_wanted = data.get("enabled", False)
+        self.manual_wanted = data.get("manual_enabled", False)
+        self.other_devices = data.get("other_devices")
 
     def _save_config(self):
         """Save converter configuration."""
         try:
-            config = {
+            write_json(self.CONFIG_FILE, {
                 "serial_port": self.serial_port,
                 "baudrate": self.baudrate,
                 "parser_type": self.parser_type,
                 "add_to_gpsd_on_start": self.add_to_gpsd_on_start,
-                "enabled": self.process is not None and self.process.poll() is None,
-            }
-            Path(self.CONFIG_FILE).write_text(json.dumps(config, indent=2))
-        except Exception:
-            pass
+                "enabled": self.serial_wanted,
+                "manual_enabled": self.manual_wanted,
+                "other_devices": self.other_devices,
+            })
+        except OSError as e:
+            self._error(f"Settings not saved, they will be lost at the next start: {e}")
 
-    def _setup_output_path(self):
-        """Setup TCP output (no file-based output due to permission issues)."""
-        # All modes now use TCP for GPSD communication
-        self.output_path = "tcp://127.0.0.1:2948"
-        self.output_mode = "tcp"
+    def _error(self, message: str):
+        logger.error(message)
+        self.errors.append(message)
+        del self.errors[:-5]
 
-    def _log_converter_output(self, stderr_pipe):
-        """Read and log converter subprocess stderr output."""
+    def wanted_mode(self) -> str | None:
+        if self.manual_wanted and manager.manual_position:
+            return "manual"
+        return "serial" if self.serial_wanted else None
+
+    # --- Process ---
+
+    def is_running(self) -> bool:
+        process = self.process
+        return process is not None and process.poll() is None
+
+    def _spawn(self, mode: str) -> tuple[bool, str]:
+        """Start the converter process and wait until it listens for gpsd."""
+        stable = stable_port_name(self.serial_port)
+        if stable != self.serial_port:  # from older settings, or saved while it was unplugged
+            self.serial_port = stable
+            self._save_config()
+        cmd = [sys.executable, str(Path(__file__).parent / "mcode_converter.py"), "--exit-with-parent"]
+        if mode == "manual":
+            cmd += ["--port", "MANUAL", "--manual-position", json.dumps(manager.manual_position)]
+        else:
+            cmd += ["--port", self.serial_port, "--baudrate", str(self.baudrate), "--parser", self.parser_type]
+        logger.info(f"Starting converter ({mode})")
         try:
-            for line in iter(stderr_pipe.readline, ''):
-                if line:
-                    logger.info(f"[Converter] {line.rstrip()}")
-        except Exception as e:
-            logger.error(f"Error reading converter output: {e}")
+            process = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except OSError as e:
+            self._error(f"Failed to start converter: {e}")
+            return False, self.errors[-1]
 
+        self.process, self.process_mode, self.converter_state = process, mode, {}
+        ready, last_lines = threading.Event(), deque(maxlen=1)
+        threading.Thread(target=self._read_state, args=(process, ready), daemon=True).start()
+        log_thread = threading.Thread(target=self._log_converter_output, args=(process, last_lines), daemon=True)
+        log_thread.start()
+
+        ready.wait(10)  # also set when the process ends
+        if process.poll() is not None or not self.converter_state:
+            self._terminate()
+            log_thread.join(1)
+            self._error(f"Converter failed to start: {last_lines[0] if last_lines else 'no answer'}")
+            return False, self.errors[-1]
+        self.errors.clear()
+        return True, "Converter started"
+
+    def _read_state(self, process: subprocess.Popen, ready: threading.Event):
+        """Follow the state that the converter reports on its standard output."""
+        for line in process.stdout:
+            try:
+                state = json.loads(line)
+            except ValueError:
+                continue
+            if process is self.process:
+                self.converter_state = state
+                ready.set()
+        ready.set()
+
+    def _log_converter_output(self, process: subprocess.Popen, last_lines: deque):
+        """Read and log converter subprocess stderr output."""
+        for line in process.stderr:
+            last_lines.append(line.rstrip())
+            logger.info(f"[Converter] {line.rstrip()}")
+
+    def _terminate(self):
+        process, self.process, self.process_mode, self.converter_state = self.process, None, None, {}
+        self._gpsd_check_at = None
+        if process is None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+    # --- Keeping it running ---
+
+    def start_supervisor(self):
+        """Start what the user wanted last time, in the background, and restart it if it ends."""
+        self._closing.clear()
+        self._supervisor = threading.Thread(target=self._supervise, daemon=True)
+        self._supervisor.start()
+
+    def shutdown(self):
+        """Stop the converter without forgetting that the user wants it."""
+        self._closing.set()
+        if self._supervisor:
+            self._supervisor.join(15)
+        with self._lock:
+            self._terminate()
+
+    def _supervise(self):
+        pause, next_try, running_since = 1, 0.0, None
+        while not self._closing.is_set():
+            try:
+                with self._lock:
+                    now = time.monotonic()
+                    mode = self.wanted_mode()
+                    if self.is_running():
+                        running_since = running_since or now
+                        if now - running_since > 60:
+                            pause = 1
+                        self._check_gpsd_connected()
+                    elif mode and now >= next_try:
+                        if self.process is not None:
+                            logger.warning("Converter ended, starting it again")
+                        running_since = None
+                        ok, _ = self._spawn(mode)
+                        next_try, pause = time.monotonic() + pause, min(pause * 2, self.MAX_PAUSE_S)
+                        if ok:
+                            self._expect_gpsd()
+            except Exception:
+                logger.exception("Converter supervision failed, going on")
+            self._closing.wait(1)
+
+    def _expect_gpsd(self):
+        self._gpsd_check_at, self._gpsd_tries = time.monotonic() + self.GPSD_CONNECT_S, 0
+
+    def _check_gpsd_connected(self):
+        """Restart gpsd if it has not connected to a new converter by itself.
+
+        gpsd (measured with 3.22) ends if it starts before the converter listens, as it may at boot,
+        and does not connect again after the converter was restarted.
+        """
+        if self._gpsd_check_at is None or time.monotonic() < self._gpsd_check_at:
+            return
+        self._gpsd_check_at = None
+        if self.converter_state.get("clients") or not self._is_device_in_gpsd_config():
+            return
+        if manager.service_state() == "inactive":  # stopped on purpose
+            return
+        logger.info("gpsd has not connected to the converter, restarting gpsd")
+        ok, msg = manager.restart()
+        if not ok:
+            self._error(msg)
+        self._gpsd_tries += 1
+        if self._gpsd_tries < self.GPSD_TRIES:
+            self._gpsd_check_at = time.monotonic() + self.GPSD_RETRY_S
+
+    # --- What the user can do ---
 
     def start(self, serial_port: str, baudrate: int = 9600) -> tuple[bool, str]:
-        """Start the MCODE converter."""
-        # Ensure any existing converter is fully stopped before starting new one
-        if self.process is not None:
-            running = self.process.poll() is None
-            if running:
-                logger.info(f"Stopping existing converter process (PID {self.process.pid})")
-                self.stop()
-                # Wait up to 2 seconds for it to terminate
-                for i in range(20):
-                    time.sleep(0.1)
-                    if self.process.poll() is not None:
-                        break
-                else:
-                    # If still running, force kill
-                    logger.warning("Converter didn't stop gracefully, force killing")
-                    try:
-                        self.process.kill()
-                        self.process.wait(timeout=1)
-                    except Exception as e:
-                        logger.error(f"Error force-killing converter: {e}")
-            self.process = None
-            self.device_path = None
+        """Convert the data of the receiver on this port, from now on."""
+        with self._lock:
+            self._terminate()
+            self.serial_port, self.baudrate = stable_port_name(serial_port), baudrate
+            self.serial_wanted, self.manual_wanted = True, False
+            self._save_config()
+            return self._start_and_connect("serial")
 
-        self.errors.clear()
+    def set_manual_position(self, position: dict) -> tuple[bool, str]:
+        """Send this position instead of the receiver's, from now on."""
+        problem = check_position(position)
+        if problem:
+            return False, problem
+        with self._lock:
+            ok, msg = manager.save_manual_position(position)
+            if not ok:
+                return False, msg
+            self._terminate()
+            self.manual_wanted = True
+            self._save_config()
+            return self._start_and_connect("manual")
 
-        # Store configuration
-        self.serial_port = serial_port
-        self.baudrate = baudrate
-        self._save_config()
-
-        try:
-            converter_script = Path(__file__).parent / "mcode_converter.py"
-            python_exe = sys.executable  # Use the same Python that's running this app
-            cmd = [
-                python_exe, str(converter_script),
-                "--port", serial_port,
-                "--baudrate", str(baudrate),
-                "--mode", "tcp",
-                "--parser", self.parser_type,
-            ]
-
-            logger.info(f"Starting converter: {' '.join(cmd)}")
-
-            self.process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-
-            self.device_path = "tcp://127.0.0.1:2948"
-            logger.info(f"Converter process started with PID {self.process.pid}")
-
-            # Give it a moment to start
-            time.sleep(0.5)
-
-            # Give it a bit longer to ensure it's really running
-            time.sleep(1)
-
-            # Check if process died
-            if self.process.poll() is not None:
-                # Process has exited - try to get error message
-                try:
-                    stdout_data, stderr_data = self.process.communicate(timeout=1)
-                    error_msg = stderr_data.strip() if stderr_data else "Unknown error"
-                    logger.error(f"Converter process died. stderr: {error_msg}")
-                    if stdout_data:
-                        logger.error(f"stdout: {stdout_data}")
-                except subprocess.TimeoutExpired:
-                    error_msg = "Process startup timeout"
-                    logger.error(error_msg)
-                self.process = None
-                return False, f"Converter failed to start: {error_msg}"
-
-            logger.info(f"Converter running on port 2948 for {self.parser_type} format")
-
-            # Start thread to read converter stderr and log it
-            if self.process and self.process.stderr:
-                stderr_thread = threading.Thread(
-                    target=self._log_converter_output,
-                    args=(self.process.stderr,),
-                    daemon=True
-                )
-                stderr_thread.start()
-
-            # Auto-add to GPSD on Linux
-            if IS_LINUX:
-                ok, msg = self.add_to_gpsd_config()
-                if ok:
-                    return True, f"Custom GPS converter started on TCP port 2948 and added to GPSD. {msg}"
-                else:
-                    return True, f"Custom GPS converter started but couldn't add to GPSD: {msg}. Converter running on TCP 2948."
-
-            return True, f"Custom GPS converter started on TCP port 2948. Serial port: {serial_port}"
-
-        except Exception as e:
-            self.errors.append(str(e))
-            self.process = None
-            return False, f"Failed to start converter: {e}"
-
-    def start_manual_position(self, position: dict) -> tuple[bool, str]:
-        """Start the MCODE converter in manual position mode (TCP server)."""
-        if self.process is not None:
-            return False, "Converter already running"
-
-        self.errors.clear()
-
-        try:
-            converter_script = Path(__file__).parent / "mcode_converter.py"
-            python_exe = sys.executable
-            manual_pos_json = json.dumps(position)
-            cmd = [
-                python_exe, str(converter_script),
-                "--port", "MANUAL",
-                "--mode", "tcp",
-                "--manual-position", manual_pos_json,
-            ]
-
-            self.process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-
-            self.device_path = "tcp://127.0.0.1:2948"
-
-            # Give it a moment to start
-            time.sleep(0.5)
-
-            # Check if process died
-            if self.process.poll() is not None:
-                # Process has exited - try to get error message
-                try:
-                    _, stderr = self.process.communicate(timeout=1)
-                    error_msg = stderr.strip() if stderr else "Unknown error"
-                except subprocess.TimeoutExpired:
-                    error_msg = "Process startup timeout"
-                self.process = None
-                return False, f"Manual position converter failed to start: {error_msg}"
-
-            # Auto-add to GPSD on Linux
-            if IS_LINUX:
-                ok, msg = self.add_to_gpsd_config()
-                if ok:
-                    return True, f"Manual position converter started on TCP port 2948. GPSD configured: {msg}"
-                else:
-                    return False, f"Converter started but GPSD config failed: {msg}. Converter running on TCP 2948 but GPSD may not be listening to it."
-
-            return True, f"Manual position converter started on TCP port 2948"
-
-        except Exception as e:
-            self.errors.append(str(e))
-            self.process = None
-            return False, f"Failed to start manual position converter: {e}"
+    def clear_manual_position(self) -> tuple[bool, str]:
+        """Forget the manual position and go back to what was used before it."""
+        with self._lock:
+            ok, msg = manager.save_manual_position(None)
+            if not ok:
+                return False, msg
+            self.manual_wanted = False
+            self._save_config()
+            if self.process_mode == "manual":
+                self._terminate()
+            if self.serial_wanted:
+                if self.is_running():
+                    return True, "Manual position cleared"
+                ok, msg = self._start_and_connect("serial")
+                return ok, f"Manual position cleared, back to the receiver. {msg}"
+            ok, msg = self._restore_devices()
+            if not ok:
+                return False, f"Manual position cleared, but gpsd's devices were not restored: {msg}"
+            return True, "Manual position cleared"
 
     def stop(self) -> tuple[bool, str]:
-        """Stop the MCODE converter."""
-        if self.process is None:
-            return False, "Converter not running"
+        """Stop the converter, and keep it off."""
+        with self._lock:
+            self.serial_wanted = self.manual_wanted = False
+            self._save_config()
+            self._terminate()
+            self.errors.clear()
+            ok, msg = self._restore_devices()
+            return ok, "Converter stopped" if ok else f"Converter stopped, but gpsd's devices were not restored: {msg}"
 
-        try:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-
-            # Note: Keep self.process reference so start() can detect stale processes
-            self.device_path = None
-            return True, "MCODE converter stopped"
-        except Exception as e:
-            self.errors.append(str(e))
-            return False, f"Error stopping converter: {e}"
+    def _start_and_connect(self, mode: str) -> tuple[bool, str]:
+        ok, msg = self._spawn(mode)
+        if not ok:
+            return False, f"{msg}. Trying again."
+        if IS_LINUX:
+            ok, gpsd_msg = self.add_to_gpsd_config()
+            if not ok:
+                return False, f"{msg} on TCP port 2948, but gpsd does not use it: {gpsd_msg}"
+        return True, f"{msg} on TCP port 2948"
 
     def get_status(self) -> dict:
         """Get converter status."""
-        running = self.process is not None and self.process.poll() is None
-        device_in_config = False
-        debug_info = None
-        fifo_info = None
-
-        if running:
-            device_in_config = self._is_device_in_gpsd_config()
-            debug_info = self._read_debug_info()
-
-        # Get FIFO permissions and info for diagnostics
-        if not IS_WINDOWS:
-            fifo_info = self._get_fifo_info()
-
+        running = self.is_running()
+        reported = self.converter_state if running else {}
+        state = reported.get("state", "starting") if running else "stopped"
         return {
             "running": running,
-            "output_path": self.device_path if running else None,
+            "wanted": self.wanted_mode(),
+            "mode": self.process_mode if running else None,
+            "state": state,  # stopped, starting, waiting (for the receiver), receiving, manual
+            "detail": reported.get("error"),
+            "gpsd_connected": bool(reported.get("clients")),
+            "output_path": self.output_path if running else None,
             "output_mode": self.output_mode,
             "platform": "Windows" if IS_WINDOWS else "Linux",
-            "fifo_info": fifo_info,
-            "device_in_config": device_in_config,
-            "debug": debug_info,
+            "device_in_config": running and self._is_device_in_gpsd_config(),
+            "debug": self._read_debug_info() if state in ("receiving", "manual") else None,
             "errors": self.errors[-5:],
         }
-
-    def _get_fifo_info(self) -> dict:
-        """Get FIFO path and permission information for diagnostics."""
-        info = {"path": self.output_path, "exists": False, "permissions": None}
-
-        if Path(self.output_path).exists():
-            info["exists"] = True
-            try:
-                stat_info = os.stat(self.output_path)
-                mode = stat_info.st_mode & 0o777
-                info["permissions"] = f"0o{mode:03o}"
-            except OSError:
-                info["permissions"] = "unknown (permission denied)"
-
-        return info
 
     def _read_debug_info(self) -> dict | None:
         """Read last debug info from converter."""
         return read_json(debug_file())
 
+    # --- gpsd's devices ---
+
+    @staticmethod
+    def _is_converter_device(device: str) -> bool:
+        """Also those of older versions."""
+        return (device == "/tmp/mcode_nmea.txt" or device.startswith(CONVERTER_DEVICE)
+                or device.startswith("udp://127.0.0.1"))
+
     def _is_device_in_gpsd_config(self) -> bool:
         """Check if converter output device is in gpsd config."""
-        if not self.device_path or not IS_LINUX:
-            return False
-        try:
-            conf = Path("/etc/default/gpsd")
-            if not conf.exists():
-                return False
-            content = conf.read_text()
-            return self.device_path in content
-        except OSError:
-            return False
+        return IS_LINUX and CONVERTER_DEVICE in manager.get_configured_devices()
+
+    def _restore_devices(self) -> tuple[bool, str]:
+        """Give gpsd back the devices that were set aside for a manual position, without the converter."""
+        if self.other_devices is None or not IS_LINUX:
+            return True, ""
+        ok, msg = manager.set_devices(self.other_devices)
+        if ok:
+            self.other_devices = None
+            self._save_config()
+            ok, msg = manager.restart()
+        if not ok:
+            self._error(msg)
+        return ok, msg
 
     def add_to_gpsd_config(self) -> tuple[bool, str]:
-        """Add converter device to gpsd config and restart gpsd."""
-        if not self.device_path:
-            return False, "Converter not running"
-
-        if IS_WINDOWS:
-            return False, "gpsd service control not available on Windows"
-
+        """Make gpsd read from the converter. Restarts gpsd only if something changes."""
         if not IS_LINUX:
-            return False, "Only supported on Linux"
-
-        try:
-            # Wait a moment to ensure converter is ready
-            time.sleep(1)
-
-            # For file-based devices, verify they exist. For TCP, skip check.
-            if not self.device_path.startswith("tcp://"):
-                if not Path(self.device_path).exists():
-                    return False, f"Device not created yet: {self.device_path}. Try again in a moment."
-
-            # Get current devices and remove any old converter devices
-            current_devices = manager.get_configured_devices()
-
-            # Remove any previous MCODE converter file or TCP devices
-            current_devices = [d for d in current_devices if not (
-                d == "/tmp/mcode_nmea.txt" or
-                d == self.output_path or
-                d.startswith("tcp://127.0.0.1:2948") or
-                d.startswith("udp://127.0.0.1")
-            )]
-
-            # Add the current device if not already present
-            if self.device_path not in current_devices:
-                current_devices.append(self.device_path)
-
-
-            # Write config
-            ok, msg = manager.set_devices(current_devices)
-            if not ok:
-                return False, f"Failed to update config: {msg}"
-
-            # Wait before restart
-            time.sleep(0.5)
-
-            # Restart gpsd
-            ok, msg = manager.restart()
-            if not ok:
-                return False, f"Config updated but failed to restart gpsd: {msg}"
-
-            # Save that user added to GPSD
+            return False, "gpsd service control is only available on Linux"
+        with self._lock:
+            if not self.is_running():
+                return False, "Converter not running"
+            current = manager.get_configured_devices()
+            others = [d for d in current if not self._is_converter_device(d)]
+            if self.process_mode == "manual":
+                # A real receiver beside it would contradict the manual position
+                if self.other_devices is None:
+                    self.other_devices = others
+                others = []
+            else:
+                others += [d for d in self.other_devices or [] if d not in others]
             self.add_to_gpsd_on_start = True
             self._save_config()
 
-            return True, f"Converter device added to gpsd and service restarted. Monitor logs with: sudo journalctl -u gpsd -f"
-        except Exception as e:
-            self.errors.append(str(e))
-            return False, f"Error: {e}"
+            changed = sorted(others + [CONVERTER_DEVICE]) != sorted(current)
+            if changed:
+                ok, msg = manager.set_devices(others + [CONVERTER_DEVICE])
+                if not ok:
+                    return False, f"Failed to update config: {msg}"
+            if self.process_mode == "serial" and self.other_devices is not None:
+                self.other_devices = None
+                self._save_config()
+            if not changed and manager.is_active():
+                self._expect_gpsd()
+                return True, "gpsd already uses the converter"
+            ok, msg = manager.restart()
+            if not ok:
+                return False, f"Config updated but failed to restart gpsd: {msg}"
+            return True, "Converter added to gpsd, gpsd restarted"
 
 
 # ---------------------------------------------------------------------------
@@ -1191,12 +1224,14 @@ def run_startup_checks() -> dict:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global startup_report
-    startup_report = run_startup_checks()
+    converter_manager.start_supervisor()
+    startup_report = await asyncio.to_thread(run_startup_checks)
     await gps_stream.start()
     network_time_task = asyncio.create_task(gps_stream.watch_network_time())
     yield
     network_time_task.cancel()
     await gps_stream.stop()
+    await asyncio.to_thread(converter_manager.shutdown)
 
 
 app = FastAPI(title="GPSD Manager", lifespan=lifespan)
@@ -1214,6 +1249,7 @@ async def index(request: Request):
 
 
 # --- API ---
+# Plain functions run in a thread. What takes time must not run in an async one, or the live page stops.
 
 @app.get("/api/startup")
 async def api_startup():
@@ -1222,7 +1258,7 @@ async def api_startup():
 
 
 @app.get("/api/status")
-async def api_status():
+def api_status():
     """Get current gpsd status."""
     status = manager.get_status()
     return asdict(status)
@@ -1253,7 +1289,7 @@ async def ws_gps(websocket: WebSocket):
 
 
 @app.post("/api/gps/enable-satellite-reporting")
-async def api_enable_satellite_reporting():
+def api_enable_satellite_reporting():
     """Enable GSV/GSA NMEA sentences on the GPS device (u-blox) and persist."""
     ok, msg = manager.enable_satellite_reporting()
     return {"success": ok, "message": msg}
@@ -1264,40 +1300,40 @@ async def api_restart_receiver(request: Request):
     """Send hot/warm/cold restart to a u-blox receiver."""
     body = await request.json()
     mode = body.get("mode", "hot")
-    ok, msg = manager.restart_receiver(mode)
+    ok, msg = await asyncio.to_thread(manager.restart_receiver, mode)
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/start")
-async def api_start():
+def api_start():
     """Start gpsd."""
     ok, msg = manager.start()
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/stop")
-async def api_stop():
+def api_stop():
     """Stop gpsd."""
     ok, msg = manager.stop()
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/restart")
-async def api_restart():
+def api_restart():
     """Restart gpsd."""
     ok, msg = manager.restart()
     return {"success": ok, "message": msg}
 
 
 @app.get("/api/logs")
-async def api_logs(lines: int = 100):
+def api_logs(lines: int = 100):
     """Get recent gpsd logs."""
     logs = manager.get_logs(lines=lines)
     return {"logs": logs}
 
 
 @app.get("/api/devices")
-async def api_devices():
+def api_devices():
     """Discover available GPS devices."""
     devices = manager.discover_devices()
     return {"devices": devices}
@@ -1308,7 +1344,7 @@ async def api_set_devices(request: Request):
     """Set the GPS device paths."""
     body = await request.json()
     paths = body.get("devices", [])
-    ok, msg = manager.set_devices(paths)
+    ok, msg = await asyncio.to_thread(manager.set_devices, paths)
     return {"success": ok, "message": msg}
 
 
@@ -1324,28 +1360,30 @@ async def api_set_option(request: Request):
     body = await request.json()
     flag = body.get("flag")
     enabled = body.get("enabled", False)
-    ok, msg = manager.set_option(flag, enabled)
+    ok, msg = await asyncio.to_thread(manager.set_option, flag, enabled)
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/options/save")
-async def api_save_options():
+def api_save_options():
     """Save current options to /etc/default/gpsd."""
     ok, msg = manager._write_config()
     return {"success": ok, "message": msg if not ok else "Options saved to config. Restart gpsd to apply."}
 
 
 @app.get("/api/config")
-async def api_config():
+def api_config():
     """Get the raw gpsd config file."""
     return manager.get_config()
 
 
 @app.get("/api/converter/config")
-async def api_converter_config():
+def api_converter_config():
     """Get saved MCODE converter configuration."""
     return {
         "serial_port": converter_manager.serial_port,
+        "serial_device": os.path.realpath(converter_manager.serial_port)
+        if converter_manager.serial_port.startswith("/dev/serial/") else converter_manager.serial_port,
         "baudrate": converter_manager.baudrate,
         "parser_type": converter_manager.parser_type,
         "add_to_gpsd_on_start": converter_manager.add_to_gpsd_on_start,
@@ -1358,12 +1396,12 @@ async def api_set_converter_config(request: Request):
     data = await request.json()
     if "parser_type" in data:
         converter_manager.parser_type = data["parser_type"]
-        converter_manager._save_config()
+        await asyncio.to_thread(converter_manager._save_config)
     return {"success": True, "parser_type": converter_manager.parser_type}
 
 
 @app.post("/api/devices/rescan")
-async def api_rescan_devices():
+def api_rescan_devices():
     """Trigger a device rescan in gpsd."""
     devices = manager.discover_devices()
     active_devices = manager._get_active_devices()
@@ -1374,7 +1412,7 @@ async def api_rescan_devices():
 
 
 @app.get("/api/converter/status")
-async def api_converter_status():
+def api_converter_status():
     """Get MCODE converter status."""
     return converter_manager.get_status()
 
@@ -1385,19 +1423,19 @@ async def api_converter_start(request: Request):
     body = await request.json()
     port = body.get("port", "/dev/ttyUSB0")
     baudrate = body.get("baudrate", 9600)
-    ok, msg = converter_manager.start(port, baudrate)
+    ok, msg = await asyncio.to_thread(converter_manager.start, port, baudrate)
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/converter/stop")
-async def api_converter_stop():
+def api_converter_stop():
     """Stop the MCODE converter."""
     ok, msg = converter_manager.stop()
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/converter/add-to-gpsd")
-async def api_converter_add_to_gpsd():
+def api_converter_add_to_gpsd():
     """Add converter device to gpsd config and restart."""
     ok, msg = converter_manager.add_to_gpsd_config()
     return {"success": ok, "message": msg}
@@ -1406,21 +1444,19 @@ async def api_converter_add_to_gpsd():
 @app.get("/api/gps/manual-position")
 async def api_get_manual_position():
     """Get the saved manual GPS position."""
-    return {"position": manager.manual_position}
+    return {"position": manager.manual_position, "active": converter_manager.wanted_mode() == "manual"}
 
 
 @app.post("/api/gps/manual-position")
 async def api_set_manual_position(request: Request):
-    """Set the manual GPS position."""
+    """Set the manual GPS position, or clear it with null."""
     data = await request.json()
     position = data.get("position")
-    manager._save_manual_position(position)
-
-    # If position is set and converter not already running, start it
-    if position and not (converter_manager.process and converter_manager.process.poll() is None):
-        converter_manager.start_manual_position(position)
-
-    return {"success": True, "position": manager.manual_position}
+    if position is None:
+        ok, msg = await asyncio.to_thread(converter_manager.clear_manual_position)
+    else:
+        ok, msg = await asyncio.to_thread(converter_manager.set_manual_position, position)
+    return {"success": ok, "message": msg, "position": manager.manual_position}
 
 
 if __name__ == "__main__":

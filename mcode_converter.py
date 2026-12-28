@@ -5,9 +5,11 @@ import math
 import os
 import platform
 import re
+import select
 import serial
 import socket
 import sys
+import threading
 import time
 from collections import deque
 from datetime import datetime
@@ -281,6 +283,8 @@ class MCODEConverter:
     """Main converter: reads GPS data from serial, outputs NMEA."""
 
     TCP_PORT = 2948
+    NO_DATA_TIMEOUT_S = 10  # the receiver sends every second: open the port again after this
+    MAX_PAUSE_S = 30
 
     def __init__(self, port: str, baudrate: int = 9600, output_path: str | None = None, output_mode: str = "auto", manual_position: dict | None = None, parser_type: str = "mcode"):
         self.port = port
@@ -298,116 +302,117 @@ class MCODEConverter:
         self.lines = LineBuffer()
         self.tcp_server = None
         self.tcp_clients = []
+        self._reported = None
         self.serial_data_lines = []  # Buffer of all serial data lines (max 1000)
 
-    def run(self):
-        """Main loop: read from serial or manual position, convert, output."""
-        if self.manual_position:
-            self._run_manual_mode()
-        else:
-            self._run_serial_mode()
+    def run(self) -> int:
+        """Convert until stopped. Returns the exit code."""
+        try:
+            self._start_tcp_server()
+        except OSError as e:
+            print(f"Cannot listen on port {self.TCP_PORT}: {e}", file=sys.stderr)
+            return 1
+        self.running = True
+        try:
+            if self.manual_position:
+                self._run_manual_mode()
+            else:
+                self._run_serial_mode()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.running = False
+            self._stop_tcp_server()
+        return 0
+
+    def _report(self, state: str | None = None, error: str | None = None):
+        """Tell gpsd Manager, on standard output, when something changed."""
+        if state is None:
+            state, error = self._reported[:2] if self._reported else ("starting", None)
+        status = (state, error, len(self.tcp_clients))
+        if status != self._reported:
+            self._reported = status
+            print(json.dumps(dict(zip(("state", "error", "clients"), status))), flush=True)
+
+    def _pause(self, seconds: float):
+        """Wait, but let gpsd connect meanwhile."""
+        end = time.monotonic() + seconds
+        while self.running and time.monotonic() < end:
+            self._check_clients()
+            time.sleep(0.1)
 
     def _run_manual_mode(self):
         """Output NMEA from manually set position via TCP."""
-        self._start_tcp_server()
-        try:
-            self.running = True
-            print(f"MCODE converter: manual position mode, TCP server on port {self.TCP_PORT}", file=sys.stderr)
-            while self.running:
-                try:
-                    self._publish("manual position", self.manual_position, self.clock.computer_time())
-                    time.sleep(1)
-                except Exception as e:
-                    print(f"Manual mode error: {e}", file=sys.stderr)
-                    time.sleep(0.5)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.running = False
-            self._stop_tcp_server()
+        self._report("manual")
+        while self.running:
+            self._publish("manual position", self.manual_position, self.clock.computer_time())
+            self._pause(1)
 
     def _run_serial_mode(self):
-        """Read from serial port and output NMEA via TCP."""
-        try:
-            ser = serial.Serial(self.port, self.baudrate, timeout=1)
-        except serial.SerialException as e:
-            print(f"Failed to open {self.port}: {e}", file=sys.stderr)
-            return
+        """Read from the receiver. If it is missing or goes away, keep trying to open it again."""
+        self._report("starting")
+        pause = 1
+        while self.running:
+            ser = None
+            self._got_line = False
+            try:
+                ser = serial.Serial(self.port, self.baudrate, timeout=0.2, write_timeout=2)
+                self._enable_receiver(ser)
+                self._read_receiver(ser)
+            except Exception as e:  # pyserial also lets termios.error and others through
+                if self._got_line:
+                    pause = 1
+                if not self._reported or self._reported[0] != "waiting":
+                    print(f"Waiting for the receiver on {self.port}: {e}", file=sys.stderr)
+                self._report("waiting", str(e))
+            finally:
+                if ser:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+            self._pause(pause)
+            pause = min(pause * 2, self.MAX_PAUSE_S)
 
-        # Send enable/disable commands to the device
-        try:
-            if self.parser_type == "gps_print":
-                enable_cmd = "gps print enable\r\n"
-                disable_cmd = "mcode atak disable\r\n"
-            else:
-                enable_cmd = "mcode atak enable\r\n"
-                disable_cmd = "gps print disable\r\n"
-
-            # Send disable command first to ensure clean state
-            ser.write(disable_cmd.encode("utf-8"))
+    def _enable_receiver(self, ser):
+        """Switch the wanted messages on and the others off."""
+        ser.reset_input_buffer()  # old lines would count as arriving now
+        self.lines = LineBuffer()
+        if self.parser_type == "gps_print":
+            commands = ("mcode atak disable", 0.2), ("gps print enable", 0.5)
+        else:
+            commands = ("gps print disable", 0.2), ("mcode atak enable", 0.5)
+        for command, pause in commands:
+            ser.write(f"{command}\r\n".encode())
             ser.flush()
-            print(f"Sent disable command: {disable_cmd.strip()}", file=sys.stderr)
-            time.sleep(0.2)
+            time.sleep(pause)
 
-            # Then send enable command
-            ser.write(enable_cmd.encode("utf-8"))
-            ser.flush()
-            print(f"Sent enable command: {enable_cmd.strip()}", file=sys.stderr)
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"Warning: Failed to send setup commands: {e}", file=sys.stderr)
+    def _read_receiver(self, ser):
+        """Convert until the port fails or nothing arrives any more."""
+        last_line = time.monotonic()
+        while self.running:
+            data = ser.read(ser.in_waiting or 1)
+            if data and self._receive(data):
+                last_line = time.monotonic()
+                if not self._got_line:
+                    print(f"Receiving from {self.port}", file=sys.stderr)
+                self._got_line = True
+                self._report("receiving")
+            elif time.monotonic() - last_line > self.NO_DATA_TIMEOUT_S:
+                raise OSError("no data from the receiver")
+            self._check_clients()
 
-        # Start TCP server
-        self._start_tcp_server()
-
-        try:
-            self.running = True
-            print(f"MCODE converter: reading from {self.port}, streaming NMEA via TCP port {self.TCP_PORT}", file=sys.stderr)
-
-            while self.running:
-                try:
-                    if ser.in_waiting:
-                        self._receive(ser.read(ser.in_waiting))
-                    else:
-                        time.sleep(0.01)
-                except Exception as e:
-                    print(f"Conversion error: {e}", file=sys.stderr)
-                    time.sleep(0.1)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.running = False
-            ser.close()
-            self._stop_tcp_server()
-
-    def _open_output(self):
-        """Open output stream (file-based for simplicity)."""
-        if not self.output_path:
-            return sys.stdout
-
-        print(f"Opening output file: {self.output_path}", file=sys.stderr)
-        try:
-            f = open(self.output_path, "w", buffering=1)
-            # Set world-readable permissions on Linux
-            if not self.is_windows:
-                try:
-                    os.chmod(self.output_path, 0o666)
-                except OSError:
-                    pass
-            return f
-        except Exception as e:
-            print(f"Failed to open output: {e}", file=sys.stderr)
-            return sys.stdout
-
-    def _receive(self, data: bytes):
-        """Handle whatever arrived; only complete lines count."""
-        for line in self.lines.feed(data):
+    def _receive(self, data: bytes) -> int:
+        """Handle whatever arrived; only complete lines count. Returns their number."""
+        lines = self.lines.feed(data)
+        for line in lines:
             self._add_serial_line(line)
             parsed = self.parser.feed_line(line)
             if parsed:
                 parsed["course"] = self.course.update(time.monotonic(), parsed["lat"], parsed["lon"],
                                                       parsed.get("h_accuracy_m"))
                 self._publish(line, parsed, self._receiver_time(parsed))
+        return len(lines)
 
     def _receiver_time(self, parsed: dict) -> dict:
         """UTC of a set from the receiver."""
@@ -451,71 +456,66 @@ class MCODEConverter:
             pass  # Silently ignore debug write errors
 
     def _start_tcp_server(self):
-        """Start TCP server to accept GPSD connections."""
-        try:
-            self.tcp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.tcp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.tcp_server.bind(('127.0.0.1', self.TCP_PORT))
-            self.tcp_server.listen(5)
-            self.tcp_server.settimeout(0.1)  # Non-blocking with timeout
-            print(f"TCP server listening on port {self.TCP_PORT}", file=sys.stderr)
-        except Exception as e:
-            print(f"Failed to start TCP server: {e}", file=sys.stderr)
+        """Start TCP server to accept GPSD connections. Raises OSError if the port is taken."""
+        self.tcp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # On Windows SO_REUSEADDR would let two converters use the port at the same time
+        option = socket.SO_EXCLUSIVEADDRUSE if self.is_windows else socket.SO_REUSEADDR
+        self.tcp_server.setsockopt(socket.SOL_SOCKET, option, 1)
+        self.tcp_server.bind(('127.0.0.1', self.TCP_PORT))
+        self.tcp_server.listen(5)
+        self.tcp_server.setblocking(False)
+        print(f"TCP server listening on port {self.TCP_PORT}", file=sys.stderr)
 
     def _stop_tcp_server(self):
         """Stop TCP server and close all connections."""
-        for client in self.tcp_clients:
-            try:
-                client.close()
-            except OSError:
-                pass
+        for connection in (*self.tcp_clients, self.tcp_server):
+            if connection:
+                connection.close()
         self.tcp_clients.clear()
-        if self.tcp_server:
-            try:
-                self.tcp_server.close()
-            except OSError:
-                pass
 
-    def _accept_clients(self):
-        """Accept any new client connections."""
-        if not self.tcp_server:
-            return
+    def _check_clients(self):
+        """Accept new connections and drop closed ones."""
         try:
             while True:
                 client, addr = self.tcp_server.accept()
-                client.settimeout(None)
+                client.settimeout(1)  # one that stops reading must not hold up the others
                 self.tcp_clients.append(client)
                 print(f"Client connected from {addr}: {len(self.tcp_clients)} total clients", file=sys.stderr)
-        except socket.timeout:
-            pass
-        except Exception as e:
-            print(f"Error accepting client: {e}", file=sys.stderr)
+        except OSError:
+            pass  # nobody is waiting
+        if self.tcp_clients:
+            for client in select.select(self.tcp_clients, [], [], 0)[0]:
+                try:
+                    if not client.recv(4096):  # what gpsd sends to its receivers is ignored
+                        self._drop_client(client)
+                except OSError:
+                    self._drop_client(client)
+        self._report()
+
+    def _drop_client(self, client):
+        client.close()
+        self.tcp_clients.remove(client)
+        print("Client disconnected", file=sys.stderr)
 
     def _send_to_clients(self, data: str):
         """Send data to all connected TCP clients."""
-        if not self.tcp_server:
-            return
-
-        # Accept any new connections first
-        self._accept_clients()
-
-        # Send data to all connected clients
-        dead_clients = []
-        data_bytes = data.encode('utf-8')
-        for i, client in enumerate(self.tcp_clients):
+        self._check_clients()
+        for client in list(self.tcp_clients):
             try:
-                client.sendall(data_bytes)
-            except (BrokenPipeError, OSError) as e:
-                dead_clients.append(i)
-                print(f"Client {i} disconnected", file=sys.stderr)
-
-        # Remove dead clients
-        for i in reversed(dead_clients):
-            try:
-                self.tcp_clients[i].close()
+                client.sendall(data.encode("utf-8"))
             except OSError:
+                self._drop_client(client)
+
+
+def exit_with_parent():
+    """End when gpsd Manager does, however that happens: its end of standard input then closes."""
+    def wait():
+        try:
+            while sys.stdin.buffer.read(1024):
                 pass
-            self.tcp_clients.pop(i)
+        finally:
+            os._exit(0)
+    threading.Thread(target=wait, daemon=True).start()
 
 
 if __name__ == "__main__":
@@ -532,7 +532,11 @@ if __name__ == "__main__":
                         help="GPS data format parser (default: mcode)")
     parser.add_argument("--manual-position", help="Manual position JSON: {\"lat\": ..., \"lon\": ..., \"alt\": ..., \"speed_ms\": ...}")
 
+    parser.add_argument("--exit-with-parent", action="store_true", help="End when standard input closes")
+
     args = parser.parse_args()
+    if args.exit_with_parent:
+        exit_with_parent()
 
     manual_pos = None
     if args.manual_position:
@@ -543,4 +547,4 @@ if __name__ == "__main__":
             sys.exit(1)
 
     converter = MCODEConverter(args.port, args.baudrate, None, args.mode, manual_pos, args.parser)
-    converter.run()
+    sys.exit(converter.run())
