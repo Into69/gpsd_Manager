@@ -115,13 +115,7 @@ def test_program_epoch():
 
 # --- What gpsd gets ---
 
-SET = "$MCODE1/2,45.10000000,-76.20000000,61.114,0,2.957,142107,5,0.02\r\n$MCODE2/2,9\r\n"
-
-
-def feed(converter, text):
-    parsed = converter.parser.feed(text)
-    if parsed:
-        converter._publish(text, parsed, converter._receiver_time(parsed))
+SET = b"$MCODE1/2,45.10000000,-76.20000000,61.114,0,2.957,142107,5,0.02\r\n$MCODE2/2,9\r\n"
 
 
 def fields(sentence):
@@ -130,8 +124,7 @@ def fields(sentence):
 
 def test_sentences_carry_gps_time_in_utc(make_converter):
     converter = make_converter(unix=TRUE - 5 * HOUR)  # the computer's clock is off by hours
-    for line in SET.splitlines(keepends=True):
-        feed(converter, line)
+    converter._receive(SET)
     gga, rmc = map(fields, converter.sent)
     assert gga[1] == rmc[1] == "152809.00"
     assert rmc[9] == "281226"
@@ -146,8 +139,8 @@ def test_no_time_of_week_leaves_time_empty(make_converter):
 
 def test_gps_print_time(make_converter):
     converter = make_converter("gps_print", unix=0, synced=False)
-    feed(converter, "[GPS TIME] week=2451 tow=142107.00 gps_sec=1\n"
-                    "ZED Alt: 61.1 Lat: 45.1 Lon: -76.2 HDOP: 0.9 Fix:2 SV:12\n")
+    converter._receive(b"[GPS TIME] week=2451 tow=142107.00 gps_sec=1\n"
+                       b"ZED Alt: 61.1 Lat: 45.1 Lon: -76.2 HDOP: 0.9 Fix:2 SV:12\n")
     assert fields(converter.sent[1])[9] + fields(converter.sent[1])[1] == "281226152809.00"
 
 

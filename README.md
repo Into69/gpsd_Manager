@@ -106,13 +106,31 @@ Without a valid time from the receiver the time is left empty; the computer's cl
 GPS time is ahead of UTC by 18 leap seconds, unchanged since 2017. If another is ever announced, change `GPS_UTC_LEAP_SECONDS` in `gps_time.py`.
 
 ### MCODE Format
-Currently supports:
-- Field 1: Latitude (decimal degrees)
-- Field 2: Longitude (decimal degrees)
-- Field 3: Altitude (meters)
-- Field 4: Speed (m/s) — converted to knots for NMEA
 
-More fields can be added as needed.
+One message, cut into parts after 63 characters, even in the middle of a number. The parts are joined with nothing in between, then split at the commas. Counted from 0:
+
+| `$MCODE` | Meaning |
+|---|---|
+| 0, 1 | Latitude, longitude (decimal degrees) |
+| 2 | Altitude (m); above sea level or ellipsoid is unknown |
+| 4 | Horizontal accuracy (m), likely |
+| 5 | GPS time of week (s) |
+| 3, 6, 7 | Not confirmed: shown on the page as received |
+
+| `$MCODESETTINGS` | Meaning |
+|---|---|
+| 0 | MGRS position |
+| 7 | Satellites used, probably |
+| 1, 8, 9 | Not confirmed: shown on the page as received |
+
+### What gpsd gets
+
+Only what the receiver states, otherwise the field is empty:
+
+- **Speed** is not sent, as no field is confirmed to hold it. gpsd itself then reports `0`; `/api/gps` reports `null`.
+- **Course** is calculated from successive positions, while moving at least 10 m and three times the accuracy within 10 seconds. It disappears within 10 seconds of stopping. Walking or poor accuracy may be too slow for one.
+- **Accuracy** in metres is in `/api/gps` as `h_accuracy_m`. NMEA has no field for it that gpsd passes on.
+- **No fix** is sent as such (GGA quality 0, RMC status `V`), without a position.
 
 ### On Windows
 - Converter outputs NMEA to file at `%TEMP%\mcode_output.txt`

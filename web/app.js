@@ -33,6 +33,10 @@ function fmtDopPair(a, b) {
     return `${fmt(a, '', 1)} / ${fmt(b, '', 1)}`;
 }
 
+function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+}
+
 function setText(id, val) {
     const el = document.getElementById(id);
     if (el) el.textContent = val;
@@ -329,6 +333,7 @@ function handleGpsUpdate(data) {
     lastUpdateLocal = performance.now();
 
     renderGpsTime(data.gps_time || {});
+    setText('gps-h-accuracy', fmt(data.h_accuracy_m, 'm', 1));
     if (data.fix_age_s !== null && data.fix_age_s !== undefined) {
         lastFixLocal = performance.now() - data.fix_age_s * 1000;
     }
@@ -699,7 +704,7 @@ async function refreshMCodeStatus() {
 
             // Organize fields into categories
             const categories = {
-                'Position': ['lat', 'lon', 'alt'],
+                'Position': ['lat', 'lon', 'alt', 'h_accuracy_m', 'course'],
                 'Quality': ['fix_quality', 'hdop', 'satellites_used'],
                 'Time': ['week', 'tow', 'gps_sec'],
             };
@@ -708,6 +713,8 @@ async function refreshMCodeStatus() {
                 'lat': 'Latitude',
                 'lon': 'Longitude',
                 'alt': 'Altitude',
+                'h_accuracy_m': 'Horizontal Accuracy',
+                'course': 'Course',
                 'fix_quality': 'Fix Quality',
                 'hdop': 'HDOP',
                 'satellites_used': 'Satellites',
@@ -729,6 +736,8 @@ async function refreshMCodeStatus() {
                 'lat': (v) => `${Math.abs(v).toFixed(5)}° ${v >= 0 ? 'N' : 'S'}`,
                 'lon': (v) => `${Math.abs(v).toFixed(5)}° ${v >= 0 ? 'E' : 'W'}`,
                 'alt': (v) => `${v.toFixed(2)} m`,
+                'h_accuracy_m': (v) => `${v.toFixed(2)} m`,
+                'course': (v) => `${v.toFixed(1)}°`,
                 'hdop': (v) => `${v.toFixed(2)}`,
                 'satellites_used': (v) => `${v}`,
                 'week': (v) => `${v}`,
@@ -754,6 +763,13 @@ async function refreshMCodeStatus() {
                     }
                 }
             }
+            const rawFields = Object.entries(parsed.raw_fields || {});
+            if (rawFields.length) {
+                parsedHtml += '<div style="color:var(--text-dim); font-size:0.75rem; margin-top:0.5rem; margin-bottom:0.25rem;"><strong>Meaning not confirmed (as received)</strong></div>';
+                for (const [name, val] of rawFields) {
+                    parsedHtml += `<div style="margin-left:0.5rem;">${name}: <span style="color:var(--blue);">${escapeHtml(val)}</span></div>`;
+                }
+            }
             document.getElementById('mcode-debug-parsed').innerHTML = parsedHtml || '<div style="color:var(--text-dim);">No data yet</div>';
 
             document.getElementById('mcode-debug-gga').textContent = data.debug.nmea_gga || '';
@@ -775,7 +791,9 @@ async function refreshMCodeStatus() {
                     // Fix quality
                     const fixMap = { 0: 'Acquiring', 1: '2D Fix', 2: '3D Fix' };
                     let fixVal = '--';
-                    if (parsed.fix_quality !== undefined) {
+                    if (parsed.fix_quality === undefined || parsed.fix_quality === null) {
+                        if (parsed.has_fix !== undefined) fixVal = parsed.has_fix ? 'Fix' : 'No fix';
+                    } else {
                         if (parsed.fix_quality in fixMap) {
                             fixVal = fixMap[parsed.fix_quality];
                         } else {
@@ -785,16 +803,16 @@ async function refreshMCodeStatus() {
                     document.getElementById('mcode-fix-quality').textContent = fixVal;
 
                     // Satellites
-                    const satsVal = parsed.satellites_used !== undefined ? `${parsed.satellites_used} satellites` : '--';
+                    const satsVal = (parsed.satellites_used ?? null) !== null ? `${parsed.satellites_used} satellites` : '--';
                     document.getElementById('mcode-satellites').textContent = satsVal;
 
                     // HDOP (Horizontal Dilution of Precision)
-                    const hdopVal = parsed.hdop !== undefined ? `${parsed.hdop.toFixed(2)} (${parsed.hdop < 1 ? 'excellent' : parsed.hdop < 2 ? 'good' : parsed.hdop < 5 ? 'moderate' : 'poor'})` : '--';
+                    const hdopVal = (parsed.hdop ?? null) !== null ? `${parsed.hdop.toFixed(2)} (${parsed.hdop < 1 ? 'excellent' : parsed.hdop < 2 ? 'good' : parsed.hdop < 5 ? 'moderate' : 'poor'})` : '--';
                     document.getElementById('mcode-hdop').textContent = hdopVal;
 
                     // Position with direction indicators
                     let posVal = '--';
-                    if (parsed.lat !== undefined && parsed.lon !== undefined) {
+                    if ((parsed.lat ?? null) !== null && (parsed.lon ?? null) !== null) {
                         const latDir = parsed.lat >= 0 ? 'N' : 'S';
                         const lonDir = parsed.lon >= 0 ? 'E' : 'W';
                         const latAbs = Math.abs(parsed.lat).toFixed(5);
@@ -804,9 +822,7 @@ async function refreshMCodeStatus() {
                     document.getElementById('mcode-position').textContent = posVal;
 
                     // Display MGRS if available
-                    if (parsed.mgrs) {
-                        document.getElementById('mcode-mgrs').textContent = parsed.mgrs;
-                    }
+                    document.getElementById('mcode-mgrs').textContent = parsed.mgrs || '--';
                 } else {
                     qualityDiv.style.display = 'none';
                 }

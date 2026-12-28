@@ -1,6 +1,7 @@
 """Convert MCODE serial GPS data to NMEA format for gpsd consumption."""
 
 import json
+import math
 import os
 import platform
 import re
@@ -8,192 +9,222 @@ import serial
 import socket
 import sys
 import time
+from collections import deque
 from datetime import datetime
 
 from gps_time import GpsClock, parse_utc
 from storage import debug_file
 
 
-class MCodeParser:
-    """Parse MCODE GPS sentences."""
+class LineBuffer:
+    """Collects received bytes and hands out complete lines only."""
+
+    MAX_BYTES = 4096  # no line is this long: noise without any line end
 
     def __init__(self):
-        self.buffer = ""
-        self.current_mcode = {}
-        self.latest_settings = {}  # Store latest MCODESETTINGS data
+        self._rest = b""
+
+    def feed(self, data: bytes) -> list[str]:
+        *lines, self._rest = re.split(rb"[\r\n]", self._rest + data)
+        if len(self._rest) > self.MAX_BYTES:
+            self._rest = b""
+        return [line.decode("utf-8", errors="replace") for line in lines if line.strip()]
+
+
+def _number(fields: list[str], index: int) -> float | None:
+    """A field as a finite number, or None if it is missing, empty or something else."""
+    try:
+        value = float(fields[index])
+    except (IndexError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _count(fields: list[str], index: int) -> int | None:
+    value = _number(fields, index)
+    return int(value) if value is not None and value >= 0 else None
+
+
+def _position(lat: float | None, lon: float | None) -> tuple[float | None, float | None]:
+    """The position, or None twice. Receivers without a fix send 0, 0."""
+    if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180 or (lat == 0 and lon == 0):
+        return None, None
+    return lat, lon
+
+
+class Parser:
+    """Turns complete lines into sets of data. Unknown values are None."""
+
+    def __init__(self):
+        self._lines = LineBuffer()
+
+    def feed_line(self, line: str) -> dict | None:
+        """Take one complete line and return the set that it completes, if any."""
+        raise NotImplementedError
 
     def feed(self, data: str) -> dict | None:
-        """Feed data and return parsed MCODE dict when complete, or None."""
-        self.buffer += data
+        """Take any piece of text and return the last set completed by it, if any."""
+        result = None
+        for line in self._lines.feed(data.encode("utf-8")):
+            result = self.feed_line(line) or result
+        return result
 
-        # Look for MCODESETTINGS lines first (they contain MGRS data)
-        settings_match = re.search(r'\$MCODESETTINGS1/2,(.+?)(?=\$|$)', self.buffer)
-        if settings_match:
-            settings_data = settings_match.group(1).rstrip()
-            self.latest_settings = self._parse_settings(settings_data)
 
-        # Look for complete MCODE sentences (multi-part)
-        # Pattern: $MCODE1/2 or $MCODE2/2
-        match = re.search(r'\$MCODE(\d+)/(\d+),(.+?)(?=\$|$)', self.buffer)
+class MCodeParser(Parser):
+    """Parse MCODE sentences.
+
+    The receiver cuts one long message after 63 characters, even inside a number, so the parts are
+    joined with nothing in between before they are split at the commas. README.md lists the fields.
+    """
+
+    PART = re.compile(r"\$(MCODE|MCODESETTINGS)(\d+)/(\d+),([^$]*)$")
+
+    def __init__(self):
+        super().__init__()
+        self._parts: dict[str, list[str]] = {}
+        self._settings: dict = {}  # of the set being received
+
+    def feed_line(self, line: str) -> dict | None:
+        match = self.PART.search(line)
         if not match:
             return None
-
-        part_num = int(match.group(1))
-        total_parts = int(match.group(2))
-        part_data = match.group(3).rstrip()
-
-        # Store the part
-        self.current_mcode[part_num] = part_data
-
-        # Clean up buffer
-        self.buffer = self.buffer[match.end():]
-
-        # If we have all parts, return parsed data
-        if len(self.current_mcode) == total_parts:
-            return self._parse_complete()
-
-        return None
-
-    def _parse_settings(self, data: str) -> dict:
-        """Parse MCODESETTINGS1/2 line to extract MGRS and satellite data."""
-        try:
-            fields = data.split(",")
-            if len(fields) >= 2:
-                return {
-                    "mgrs": fields[0].strip(),  # e.g., "18T UR 12345 67890"
-                    "satellites": int(fields[8]) if len(fields) > 8 else None,
-                }
-        except (ValueError, IndexError):
-            pass
-        return {}
-
-    def _parse_complete(self) -> dict | None:
-        """Parse complete MCODE data from all parts."""
-        try:
-            # Join all parts and split by comma
-            full_data = "".join(self.current_mcode[i] for i in sorted(self.current_mcode.keys()))
-            fields = full_data.split(",")
-
-            if len(fields) < 4:
-                self.current_mcode.clear()
-                return None
-
-            result = {
-                "lat": float(fields[0]),
-                "lon": float(fields[1]),
-                "alt": float(fields[2]),
-                "speed_ms": float(fields[3]) if len(fields) > 3 else 0,
-                "tow": float(fields[5]) if len(fields) > 5 else None,  # GPS time of week, s
-            }
-
-            # Add MGRS data if available from latest MCODESETTINGS
-            if self.latest_settings:
-                if "mgrs" in self.latest_settings:
-                    result["mgrs"] = self.latest_settings["mgrs"]
-                if "satellites" in self.latest_settings:
-                    result["satellites_used"] = self.latest_settings["satellites"]
-
-            self.current_mcode.clear()
-            return result
-        except (ValueError, IndexError):
-            self.current_mcode.clear()
+        kind, number, total = match.group(1), int(match.group(2)), int(match.group(3))
+        parts = self._parts.pop(kind, [])
+        if number == 1:
+            parts = []
+        elif number != len(parts) + 1:
+            return None  # a part is missing: wait for the next set
+        parts.append(match.group(4))
+        if number < total:
+            self._parts[kind] = parts
             return None
 
+        fields = "".join(parts).split(",")
+        if kind == "MCODESETTINGS":
+            self._settings = self._parse_settings(fields)
+            return None
+        settings, self._settings = self._settings, {}
+        return self._parse_position(fields, settings)
 
-class GPSPrintParser:
+    @staticmethod
+    def _parse_settings(fields: list[str]) -> dict:
+        return {
+            "mgrs": fields[0].strip() or None,
+            "satellites_used": _count(fields, 7),
+            "raw_fields": {f"MCODESETTINGS {i}": fields[i] for i in (1, 8, 9) if i < len(fields)},
+        }
+
+    @staticmethod
+    def _parse_position(fields: list[str], settings: dict) -> dict | None:
+        if len(fields) < 4:
+            return None
+        lat, lon = _position(_number(fields, 0), _number(fields, 1))
+        has_fix = lat is not None
+        return {
+            "lat": lat,
+            "lon": lon,
+            "alt": _number(fields, 2) if has_fix else None,
+            "has_fix": has_fix,
+            "h_accuracy_m": _number(fields, 4) if has_fix else None,
+            "speed_ms": None,  # probably field 7, not confirmed
+            "tow": _number(fields, 5),  # GPS time of week, s
+            "mgrs": settings.get("mgrs") if has_fix else None,
+            "satellites_used": settings.get("satellites_used"),
+            # Meaning not confirmed: shown as received, used for nothing
+            "raw_fields": {**{f"MCODE {i}": fields[i] for i in (3, 6, 7) if i < len(fields)},
+                           **settings.get("raw_fields", {})},
+        }
+
+
+class GPSPrintParser(Parser):
     """Parse GPS print format data."""
 
     def __init__(self):
-        self.buffer = ""
+        super().__init__()
         self.gps_time_data = {}
-        self.zed_data = {}
 
-    def feed(self, data: str) -> dict | None:
-        """Feed data and return parsed GPS dict when complete, or None."""
-        self.buffer += data
-
-        # Normalize line endings: ensure all lines end with \n
-        self.buffer = self.buffer.replace('\r\n', '\n').replace('\r', '\n')
-
-        lines = self.buffer.split('\n')
-        # Keep the last incomplete line in buffer
-        self.buffer = lines[-1]
-
-        parsed = None
-        for line in lines[:-1]:
-            line = line.strip()
-            if not line:
-                continue
-
-            # Parse GPS TIME line
-            if line.startswith('[GPS TIME]'):
-                time_match = re.search(r'week=(\d+)\s+tow=([\d.]+)\s+gps_sec=([^\s]*)', line)
-                if time_match:
-                    self.gps_time_data = {
-                        'week': int(time_match.group(1)),
-                        'tow': float(time_match.group(2)),
-                        'gps_sec': time_match.group(3),
-                    }
-                    # Also capture raw line for debugging
-                    self.gps_time_data['raw_line'] = line
-
-            # Parse ZED Alt line
-            elif line.startswith('ZED Alt:'):
-                alt_match = re.search(r'ZED Alt:\s+([-\d.]+)', line)
-                lat_match = re.search(r'Lat:\s+([-\d.]+)', line)
-                lon_match = re.search(r'Lon:\s+([-\d.]+)', line)
-                hdop_match = re.search(r'HDOP:\s+([\d.]+)', line)
-                fix_match = re.search(r'Fix:(\d+)', line)
-                sv_match = re.search(r'SV:(\d+)', line)
-
-                if alt_match and lat_match and lon_match:
-                    self.zed_data = {
-                        'alt': float(alt_match.group(1)),
-                        'lat': float(lat_match.group(1)),
-                        'lon': float(lon_match.group(1)),
-                        'hdop': float(hdop_match.group(1)) if hdop_match else 0,
-                        'fix': int(fix_match.group(1)) if fix_match else 0,
-                        'sv': int(sv_match.group(1)) if sv_match else 0,
-                        'raw_line': line,
-                    }
-
-                    # If we have both GPS time and ZED data, return the parsed result
-                    if self.gps_time_data and self.zed_data:
-                        parsed = self._parse_complete()
-
-        return parsed
-
-    def _parse_complete(self) -> dict | None:
-        """Combine GPS time and ZED data into standard format."""
-        try:
-            # Combine all decoded info
-            result = {
-                "lat": self.zed_data['lat'],
-                "lon": self.zed_data['lon'],
-                "alt": self.zed_data['alt'],
-                "speed_ms": 0,  # Speed not provided in this format
-                # Additional decoded fields
-                "week": self.gps_time_data.get('week'),
-                "tow": self.gps_time_data.get('tow'),
-                "hdop": self.zed_data.get('hdop'),
-                "fix_quality": self.zed_data.get('fix'),  # 0=Acquiring, 1=2D fix, 2=3D fix
-                "satellites_used": self.zed_data.get('sv'),
-            }
-            return result
-        except (ValueError, KeyError):
+    def feed_line(self, line: str) -> dict | None:
+        line = line.strip()
+        if line.startswith('[GPS TIME]'):
+            match = re.search(r'week=(\d+)\s+tow=([\d.]+)', line)
+            tow = _number([match.group(2)], 0) if match else None
+            self.gps_time_data = {'week': int(match.group(1)), 'tow': tow} if match else {}
             return None
+        if not line.startswith('ZED Alt:') or not self.gps_time_data:
+            return None
+
+        def value(pattern: str) -> float | None:
+            match = re.search(pattern, line)
+            return _number([match.group(1)], 0) if match else None
+
+        def count(pattern: str) -> int | None:
+            number = value(pattern)
+            return None if number is None else int(number)
+
+        alt, hdop = value(r'ZED Alt:\s+([-\d.]+)'), value(r'HDOP:\s+([\d.]+)')
+        lat, lon = _position(value(r'Lat:\s+([-\d.]+)'), value(r'Lon:\s+([-\d.]+)'))
+        fix = count(r'Fix:(\d+)')  # 0=Acquiring, 1=2D fix, 2=3D fix
+        has_fix = lat is not None and fix != 0
+        return {
+            "lat": lat if has_fix else None,
+            "lon": lon if has_fix else None,
+            "alt": alt if has_fix else None,
+            "has_fix": has_fix,
+            "speed_ms": None,  # Not provided in this format
+            "week": self.gps_time_data.get('week'),
+            "tow": self.gps_time_data.get('tow'),
+            "hdop": hdop if has_fix else None,
+            "fix_quality": fix,
+            "satellites_used": count(r'SV:(\d+)'),
+        }
+
+
+class CourseEstimator:
+    """Course over ground from successive positions, None unless clearly moving.
+
+    The distance covered within the last seconds must be well above what the position wanders by
+    itself while standing still.
+    """
+
+    WINDOW_S = 10.0
+    MIN_DISTANCE_M = 10.0
+    ACCURACY_FACTOR = 3.0
+    UNKNOWN_ACCURACY_M = 10.0
+    EARTH_RADIUS_M = 6371000.0
+
+    def __init__(self):
+        self._track: deque[tuple[float, float, float]] = deque()
+
+    def update(self, now: float, lat: float | None, lon: float | None, accuracy_m: float | None) -> float | None:
+        """Add a position, `now` in seconds, and return the course in degrees."""
+        if lat is None or lon is None:
+            self._track.clear()
+            return None
+        while self._track and now - self._track[0][0] > self.WINDOW_S:
+            self._track.popleft()
+        self._track.append((now, lat, lon))
+
+        accuracy = self.UNKNOWN_ACCURACY_M if accuracy_m is None else accuracy_m
+        needed = max(self.MIN_DISTANCE_M, self.ACCURACY_FACTOR * accuracy)
+        for _, old_lat, old_lon in reversed(self._track):  # the latest one far enough away
+            north = math.radians(lat - old_lat) * self.EARTH_RADIUS_M
+            east = (math.radians((lon - old_lon + 180) % 360 - 180) * self.EARTH_RADIUS_M
+                    * math.cos(math.radians(lat)))
+            if math.hypot(north, east) >= needed:
+                return round(math.degrees(math.atan2(east, north)) % 360, 1) % 360
+        return None
 
 
 class NMEAGenerator:
-    """Generate standard NMEA sentences from MCODE data."""
+    """Generate standard NMEA sentences. What is not known stays empty."""
 
     @staticmethod
-    def _checksum(sentence: str) -> str:
-        """Calculate NMEA checksum."""
+    def _sentence(body: str) -> str:
+        """Add the start, the checksum and the line end."""
         checksum = 0
-        for char in sentence:
+        for char in body:
             checksum ^= ord(char)
-        return f"{checksum:02X}"
+        return f"${body}*{checksum:02X}\r\n"
 
     @staticmethod
     def _time(utc: datetime | None) -> str:
@@ -201,59 +232,49 @@ class NMEAGenerator:
         return f"{utc:%H%M%S}.{utc.microsecond // 10000:02d}" if utc else ""
 
     @staticmethod
-    def _dms_from_decimal(decimal_degrees: float, is_lat: bool) -> tuple[str, str]:
-        """Convert decimal degrees to DDmm.mmmm format and return (dms, dir)."""
-        is_negative = decimal_degrees < 0
-        abs_val = abs(decimal_degrees)
+    def _angle(degrees: float | None, positive: str, negative: str, digits: int) -> str:
+        """Decimal degrees as "ddmm.mmmmmm,N"."""
+        if degrees is None:
+            return ","
+        # Rounded once, before it is split up, so that 60.000000 minutes cannot appear
+        whole, micro_minutes = divmod(round(abs(degrees) * 60_000_000), 60_000_000)
+        minutes, fraction = divmod(micro_minutes, 1_000_000)
+        direction = negative if degrees < 0 else positive
+        return f"{whole:0{digits}d}{minutes:02d}.{fraction:06d},{direction}"
 
-        degrees = int(abs_val)
-        minutes = (abs_val - degrees) * 60
+    @classmethod
+    def _position(cls, data: dict) -> tuple[bool, str]:
+        """Whether there is a fix, and the four position fields."""
+        lat, lon = data.get("lat"), data.get("lon")
+        if lat is None or lon is None or not data.get("has_fix", True):
+            lat = lon = None
+        return lat is not None, f"{cls._angle(lat, 'N', 'S', 2)},{cls._angle(lon, 'E', 'W', 3)}"
 
-        if is_lat:
-            direction = "S" if is_negative else "N"
-            dms = f"{degrees:02d}{minutes:07.4f}"
-        else:
-            direction = "W" if is_negative else "E"
-            dms = f"{degrees:03d}{minutes:07.4f}"
-
-        return dms, direction
+    @staticmethod
+    def _optional(value: float | None, spec: str) -> str:
+        return "" if value is None else format(value, spec)
 
     @classmethod
     def gga(cls, data: dict, timestamp: datetime | None = None) -> str:
         """Generate $GPGGA sentence (position fix). The timestamp is UTC."""
-        time_str = cls._time(timestamp)
-        lat_dms, lat_dir = cls._dms_from_decimal(data["lat"], is_lat=True)
-        lon_dms, lon_dir = cls._dms_from_decimal(data["lon"], is_lat=False)
-
-        # Fix quality: 1=GPS fix, 0=no fix
-        fix_quality = 1 if data.get("lat") and data.get("lon") else 0
-
-        # Build sentence (without $ and checksum)
-        sentence = f"GPGGA,{time_str},{lat_dms},{lat_dir},{lon_dms},{lon_dir},{fix_quality},00,99.99,{data['alt']:.1f},M,0,M,,"
-
-        checksum = cls._checksum(sentence)
-        return f"${sentence}*{checksum}\r\n"
+        fix, position = cls._position(data)
+        satellites = cls._optional(data.get("satellites_used"), "02d")
+        hdop = cls._optional(data.get("hdop"), ".2f")
+        altitude = cls._optional(data.get("alt") if fix else None, ".1f")
+        geoid = "0,M" if altitude else ","
+        return cls._sentence(f"GPGGA,{cls._time(timestamp)},{position},{int(fix)},{satellites},{hdop},"
+                             f"{altitude},{'M' if altitude else ''},{geoid},,")
 
     @classmethod
     def rmc(cls, data: dict, timestamp: datetime | None = None) -> str:
         """Generate $GPRMC sentence (position, speed, course). The timestamp is UTC."""
-        time_str = cls._time(timestamp)
-        date_str = timestamp.strftime("%d%m%y") if timestamp else ""
-
-        # Status: A=active, V=void
-        status = "A" if data.get("lat") and data.get("lon") else "V"
-
-        lat_dms, lat_dir = cls._dms_from_decimal(data["lat"], is_lat=True)
-        lon_dms, lon_dir = cls._dms_from_decimal(data["lon"], is_lat=False)
-
-        # Convert speed from m/s to knots (1 m/s = 1.94384 knots)
-        speed_knots = data.get("speed_ms", 0) * 1.94384
-
-        # Build sentence
-        sentence = f"GPRMC,{time_str},{status},{lat_dms},{lat_dir},{lon_dms},{lon_dir},{speed_knots:.2f},0,{date_str},,"
-
-        checksum = cls._checksum(sentence)
-        return f"${sentence}*{checksum}\r\n"
+        fix, position = cls._position(data)
+        speed = data.get("speed_ms") if fix else None
+        speed_knots = "" if speed is None else f"{speed * 1.94384:.2f}"
+        course = cls._optional(data.get("course") if fix else None, ".1f")
+        date = f"{timestamp:%d%m%y}" if timestamp else ""
+        return cls._sentence(f"GPRMC,{cls._time(timestamp)},{'A' if fix else 'V'},{position},"
+                             f"{speed_knots},{course},{date},,")
 
 
 class MCODEConverter:
@@ -273,6 +294,8 @@ class MCODEConverter:
         self.is_windows = platform.system() == "Windows"
         self.debug_file = str(debug_file())
         self.clock = GpsClock()
+        self.course = CourseEstimator()
+        self.lines = LineBuffer()
         self.tcp_server = None
         self.tcp_clients = []
         self.serial_data_lines = []  # Buffer of all serial data lines (max 1000)
@@ -344,15 +367,7 @@ class MCODEConverter:
             while self.running:
                 try:
                     if ser.in_waiting:
-                        data = ser.read(ser.in_waiting).decode("utf-8", errors="replace")
-
-                        # Add all incoming serial data to buffer
-                        self._add_serial_data(data)
-
-                        parsed = self.parser.feed(data)
-
-                        if parsed:
-                            self._publish(data, parsed, self._receiver_time(parsed))
+                        self._receive(ser.read(ser.in_waiting))
                     else:
                         time.sleep(0.01)
                 except Exception as e:
@@ -384,10 +399,20 @@ class MCODEConverter:
             print(f"Failed to open output: {e}", file=sys.stderr)
             return sys.stdout
 
+    def _receive(self, data: bytes):
+        """Handle whatever arrived; only complete lines count."""
+        for line in self.lines.feed(data):
+            self._add_serial_line(line)
+            parsed = self.parser.feed_line(line)
+            if parsed:
+                parsed["course"] = self.course.update(time.monotonic(), parsed["lat"], parsed["lon"],
+                                                      parsed.get("h_accuracy_m"))
+                self._publish(line, parsed, self._receiver_time(parsed))
+
     def _receiver_time(self, parsed: dict) -> dict:
         """UTC of a set from the receiver."""
         tow = parsed.get("tow")
-        if tow == 0 and not (parsed["lat"] or parsed["lon"]):
+        if tow == 0 and not parsed["has_fix"]:
             tow = None  # all zero: a receiver that knows nothing yet, not the start of a week
         return self.clock.resolve(tow, parsed.get("week"))
 
@@ -400,15 +425,10 @@ class MCODEConverter:
         self._send_to_clients(gga)
         self._send_to_clients(rmc)
 
-    def _add_serial_data(self, data: str):
-        """Add incoming serial data to buffer (max 1000 lines)."""
-        lines = data.split('\n')
-        for line in lines:
-            if line.strip():  # Only add non-empty lines
-                self.serial_data_lines.append(line.strip())
-        # Keep only last 1000 lines
-        if len(self.serial_data_lines) > 1000:
-            self.serial_data_lines = self.serial_data_lines[-1000:]
+    def _add_serial_line(self, line: str):
+        """Keep the receiver's lines as they came (max 1000)."""
+        self.serial_data_lines.append(line)
+        del self.serial_data_lines[:-1000]
 
     def _write_debug_info(self, raw_line: str, parsed: dict, nmea_gga: str, nmea_rmc: str, time_info: dict):
         """Write debug info to JSON file."""

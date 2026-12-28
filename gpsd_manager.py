@@ -1089,10 +1089,9 @@ class GpsdStream:
             self.last_data_at = now
             self._broadcast()
 
-    def _gps_time(self) -> dict:
+    def _gps_time(self, received: dict) -> dict:
         """GPS time in UTC and local time, and how the computer's clock compares."""
-        received = (self.receiver.current() or {}).get("time")
-        info = received or (self._tpv_time if self.connected else None) or {
+        info = received.get("time") or (self._tpv_time if self.connected else None) or {
             "source": None, "utc": None, "local": None, "week_source": None, "trusted": False,
             "clock_minus_gps_s": None,
         }
@@ -1106,13 +1105,21 @@ class GpsdStream:
     def snapshot(self) -> dict:
         now = time.monotonic()
         age = (now - self.last_data_at) if self.last_data_at else None
+        received = self.receiver.current() or {}
+        parsed = received.get("parsed_fields")
+        state = dict(self.state)
+        if parsed and parsed.get("speed_ms") is None:
+            state["speed"] = state["eps"] = None  # gpsd turns an unknown speed into 0
         return {
             "connected": self.connected,
             "error": self.error,
             "data_age_s": age,
             "fix_age_s": (now - self.last_fix_at) if self.last_fix_at else None,
-            "gps_time": self._gps_time(),
-            **self.state,
+            "gps_time": self._gps_time(received),
+            # As the receiver states it, in metres; gpsd has no way to pass this on
+            "h_accuracy_m": parsed.get("h_accuracy_m") if parsed else None,
+            "receiver": parsed,
+            **state,
         }
 
     def _broadcast(self):
