@@ -89,6 +89,22 @@ The converter can automatically feed data into the running gpsd instance:
 4. GPSD service is restarted
 5. Real-time GPS data appears in the main "GPS Information" panel
 
+### Date and time
+
+gpsd gets the receiver's own time, in UTC. MCODE receivers send the GPS time of week but **not which week it is**. The page and `/api/gps` (`gps_time.week_source`) tell where the week comes from:
+
+| `week_source` | Meaning |
+|---|---|
+| `network` | The computer's clock follows network time. Certain. |
+| `receiver` | The receiver sends the week ("GPS Print" format). |
+| `last known` | From the latest of the computer's clock, the last good time (saved every 10 minutes in the settings folder) and the date of this program version. |
+
+**Limit:** a computer without a clock battery that was off for more than about 6 days and has no network gets a date that is off by whole weeks, until it has network time again. The time of day is right all the same. A computer clock that is ahead by more than 12 hours, without network time, can also give a wrong week.
+
+Without a valid time from the receiver the time is left empty; the computer's clock is never used in its place. Only a position entered by hand is sent with the computer's clock, and labelled as such.
+
+GPS time is ahead of UTC by 18 leap seconds, unchanged since 2017. If another is ever announced, change `GPS_UTC_LEAP_SECONDS` in `gps_time.py`.
+
 ### MCODE Format
 Currently supports:
 - Field 1: Latitude (decimal degrees)
@@ -114,6 +130,9 @@ Both files are world-readable and updated in real-time as data arrives.
 ```
 gpsd_manager.py      - Application (FastAPI server + gpsd management logic)
 mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
+gps_time.py          - UTC from the GPS time of week
+storage.py           - Where settings and data are kept
+tests/               - Tests: pip install pytest, then run pytest
 web/index.html       - Web interface (single-page, self-contained)
 requirements.txt     - Python dependencies
 ```

@@ -22,6 +22,9 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from gps_time import describe, network_time_synced, parse_utc
+from storage import debug_file, read_json
+
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
 
@@ -862,14 +865,7 @@ class MCODEConverterManager:
 
     def _read_debug_info(self) -> dict | None:
         """Read last debug info from converter."""
-        debug_file = Path(tempfile.gettempdir()) / "mcode_debug.json"
-        try:
-            if debug_file.exists():
-                data = json.loads(debug_file.read_text())
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
-        return None
+        return read_json(debug_file())
 
     def _is_device_in_gpsd_config(self) -> bool:
         """Check if converter output device is in gpsd config."""
@@ -947,6 +943,26 @@ class MCODEConverterManager:
 # Async gpsd stream
 # ---------------------------------------------------------------------------
 
+class ReceiverData:
+    """What the converter last wrote, or None once it is no longer current."""
+
+    MAX_AGE_S = 5.0
+
+    def __init__(self):
+        self._mtime: float | None = None
+        self._data: dict | None = None
+
+    def current(self) -> dict | None:
+        try:
+            mtime = debug_file().stat().st_mtime
+        except OSError:
+            return None
+        if mtime != self._mtime:
+            data = read_json(debug_file())
+            self._mtime, self._data = mtime, data if isinstance(data, dict) else None
+        return self._data if abs(time.time() - mtime) <= self.MAX_AGE_S else None
+
+
 class GpsdStream:
     """Persistent async connection to gpsd that fans out updates to subscribers."""
 
@@ -961,6 +977,10 @@ class GpsdStream:
         self.connected: bool = False
         self.error: str | None = None
         self.last_data_at: float = 0.0
+        self.last_fix_at: float = 0.0
+        self.receiver = ReceiverData()
+        self.network_synced: bool | None = None
+        self._tpv_time: dict | None = None  # time from gpsd, for receivers without the converter
         self._sky_by_talker: dict[str, tuple[float, dict]] = {}
         self._task: asyncio.Task | None = None
         self._subscribers: set[asyncio.Queue] = set()
@@ -1048,6 +1068,13 @@ class GpsdStream:
         if cls == "TPV":
             GpsdManager._parse_tpv(data, self.state)
             self.last_data_at = time.monotonic()
+            if data.get("mode", 0) >= 2:
+                self.last_fix_at = self.last_data_at
+            utc = parse_utc(data.get("time"))
+            self._tpv_time = {
+                **describe(utc.timestamp(), "gpsd"), "week_source": None, "trusted": None,
+                "clock_minus_gps_s": round(time.time() - utc.timestamp(), 2),
+            } if utc else None
             self._broadcast()
         elif cls == "SKY":
             talker = data.get("talker") or "_default"
@@ -1062,12 +1089,29 @@ class GpsdStream:
             self.last_data_at = now
             self._broadcast()
 
+    def _gps_time(self) -> dict:
+        """GPS time in UTC and local time, and how the computer's clock compares."""
+        received = (self.receiver.current() or {}).get("time")
+        info = received or (self._tpv_time if self.connected else None) or {
+            "source": None, "utc": None, "local": None, "week_source": None, "trusted": False,
+            "clock_minus_gps_s": None,
+        }
+        return {**info, "network_synced": self.network_synced}
+
+    async def watch_network_time(self):
+        while True:
+            self.network_synced = await asyncio.to_thread(network_time_synced)
+            await asyncio.sleep(30)
+
     def snapshot(self) -> dict:
-        age = (time.monotonic() - self.last_data_at) if self.last_data_at else None
+        now = time.monotonic()
+        age = (now - self.last_data_at) if self.last_data_at else None
         return {
             "connected": self.connected,
             "error": self.error,
             "data_age_s": age,
+            "fix_age_s": (now - self.last_fix_at) if self.last_fix_at else None,
+            "gps_time": self._gps_time(),
             **self.state,
         }
 
@@ -1142,7 +1186,9 @@ async def lifespan(app: FastAPI):
     global startup_report
     startup_report = run_startup_checks()
     await gps_stream.start()
+    network_time_task = asyncio.create_task(gps_stream.watch_network_time())
     yield
+    network_time_task.cancel()
     await gps_stream.stop()
 
 

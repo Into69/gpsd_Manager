@@ -273,7 +273,7 @@ async function restartReceiver(btn, mode) {
 // GPS info via WebSocket
 // ---------------------------------------------------------------------------
 let lastGpsData = null;
-let lastFixTime = null;   // ms epoch from data.time
+let lastFixLocal = null;  // local performance.now() at the last fix: no clock involved
 let lastUpdateLocal = 0;  // local performance.now() when we got the last message
 let ws = null;
 let wsReconnectDelay = 1000;
@@ -328,6 +328,11 @@ function handleGpsUpdate(data) {
     lastGpsData = data;
     lastUpdateLocal = performance.now();
 
+    renderGpsTime(data.gps_time || {});
+    if (data.fix_age_s !== null && data.fix_age_s !== undefined) {
+        lastFixLocal = performance.now() - data.fix_age_s * 1000;
+    }
+
     if (!data.connected) {
         setConnState('disconnected', data.error || 'gpsd unreachable');
         showGpsError(data.error || 'gpsd unreachable');
@@ -335,11 +340,33 @@ function handleGpsUpdate(data) {
     }
     setConnState('connected');
 
-    if (data.time) {
-        const t = Date.parse(data.time);
-        if (!Number.isNaN(t)) lastFixTime = t;
-    }
     renderGps(data);
+}
+
+function fmtIsoTime(iso) {
+    // "2026-12-28T15:28:09Z" -> "2026-12-28 15:28:09", keeping a UTC offset if there is one
+    return iso ? iso.replace('T', ' ').replace(/\.\d+/, '').replace('Z', '') : '--';
+}
+
+function renderGpsTime(t) {
+    const fromComputer = t.source === 'computer clock';
+    setText('gps-time', fmtIsoTime(t.utc) + (fromComputer && t.utc ? ' (computer clock, not GPS)' : ''));
+    setText('gps-time-local', fmtIsoTime(t.local));
+    const diff = t.clock_minus_gps_s;
+    let diffText = '--';
+    if (diff !== null && diff !== undefined) {
+        diffText = Math.abs(diff) < 2 ? `correct (${diff.toFixed(1)} s)`
+            : `${Math.abs(diff).toFixed(1)} s ${diff > 0 ? 'ahead' : 'behind'}`;
+    }
+    setText('gps-clock-diff', diffText);
+    setText('gps-network-time', t.network_synced === true ? 'synchronised'
+        : t.network_synced === false ? 'not synchronised' : 'unknown');
+    const weekText = {
+        'network': 'network time',
+        'receiver': 'receiver',
+        'last known': 'last known time (may be off by whole weeks)',
+    };
+    setText('gps-week-source', weekText[t.week_source] || '--');
 }
 
 function showGpsError(msg) {
@@ -373,7 +400,6 @@ function renderGps(data) {
     setText('gps-magtrack', fmt(data.magtrack, '°', 1));
     setText('gps-magvar', fmt(data.magvar, '°', 2));
     setText('gps-climb', fmt(data.climb, 'm/s', 2));
-    setText('gps-time', data.time || '--');
 
     setText('gps-epx', fmt(data.epx, 'm', 2));
     setText('gps-epy', fmt(data.epy, 'm', 2));
@@ -514,9 +540,9 @@ function renderSkyPlot(sats) {
 function tickStaleness() {
     const ageEl = document.getElementById('fix-age');
 
-    // Fix age (based on TPV.time)
-    if (lastFixTime) {
-        const ageSec = Math.max(0, (Date.now() - lastFixTime) / 1000);
+    // Fix age
+    if (lastFixLocal !== null) {
+        const ageSec = Math.max(0, (performance.now() - lastFixLocal) / 1000);
         if (ageEl) {
             ageEl.textContent = formatAge(ageSec);
             ageEl.className = 'fix-age' + (ageSec > 30 ? ' very-stale' : ageSec > 5 ? ' stale' : '');
@@ -741,7 +767,9 @@ async function refreshMCodeStatus() {
                     qualityDiv.style.display = 'block';
 
                     // Date/Time
-                    const datetimeVal = parsed.datetime_str || '--';
+                    const time = data.debug.time || {};
+                    const datetimeVal = fmtIsoTime(time.utc)
+                        + (time.utc && time.source === 'computer clock' ? ' (computer clock, not GPS)' : '');
                     document.getElementById('mcode-datetime').textContent = datetimeVal;
 
                     // Fix quality

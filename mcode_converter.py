@@ -8,28 +8,10 @@ import serial
 import socket
 import sys
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime
 
-
-def gps_time_to_datetime(gps_week: int, tow_seconds: float) -> datetime:
-    """Convert GPS week and time of week to UTC datetime.
-
-    GPS epoch: January 6, 1980 00:00:00 UTC
-    Each GPS week has 604800 seconds (7 days).
-    Does not account for leap seconds (GPS time is continuous, UTC has leap seconds).
-    """
-    # GPS epoch in Unix time (seconds since Jan 1, 1970)
-    GPS_EPOCH_UNIX = 315964800
-
-    # Calculate total seconds since GPS epoch
-    total_seconds = (gps_week * 604800) + tow_seconds
-
-    # Convert to Unix timestamp
-    unix_timestamp = GPS_EPOCH_UNIX + total_seconds
-
-    # Convert to datetime (using timezone-aware UTC to avoid deprecation warning)
-    return datetime.fromtimestamp(unix_timestamp, tz=timezone.utc).replace(tzinfo=None)
+from gps_time import GpsClock, parse_utc
+from storage import debug_file
 
 
 class MCodeParser:
@@ -101,6 +83,7 @@ class MCodeParser:
                 "lon": float(fields[1]),
                 "alt": float(fields[2]),
                 "speed_ms": float(fields[3]) if len(fields) > 3 else 0,
+                "tow": float(fields[5]) if len(fields) > 5 else None,  # GPS time of week, s
             }
 
             # Add MGRS data if available from latest MCODESETTINGS
@@ -183,25 +166,12 @@ class GPSPrintParser:
     def _parse_complete(self) -> dict | None:
         """Combine GPS time and ZED data into standard format."""
         try:
-            # Convert GPS time to datetime
-            gps_datetime = None
-            datetime_str = None
-            if self.gps_time_data.get('week') is not None and self.gps_time_data.get('tow') is not None:
-                gps_datetime = gps_time_to_datetime(
-                    self.gps_time_data['week'],
-                    self.gps_time_data['tow']
-                )
-                # Format for display: YYYY-MM-DD HH:MM:SS UTC
-                datetime_str = gps_datetime.strftime("%Y-%m-%d %H:%M:%S") + " UTC"
-
             # Combine all decoded info
             result = {
                 "lat": self.zed_data['lat'],
                 "lon": self.zed_data['lon'],
                 "alt": self.zed_data['alt'],
                 "speed_ms": 0,  # Speed not provided in this format
-                "timestamp": gps_datetime,  # Converted GPS time (for NMEA generation)
-                "datetime_str": datetime_str,  # Human-readable format for display
                 # Additional decoded fields
                 "week": self.gps_time_data.get('week'),
                 "tow": self.gps_time_data.get('tow'),
@@ -226,6 +196,11 @@ class NMEAGenerator:
         return f"{checksum:02X}"
 
     @staticmethod
+    def _time(utc: datetime | None) -> str:
+        """hhmmss.ss, or empty: an unknown time is never replaced by the computer's clock."""
+        return f"{utc:%H%M%S}.{utc.microsecond // 10000:02d}" if utc else ""
+
+    @staticmethod
     def _dms_from_decimal(decimal_degrees: float, is_lat: bool) -> tuple[str, str]:
         """Convert decimal degrees to DDmm.mmmm format and return (dms, dir)."""
         is_negative = decimal_degrees < 0
@@ -245,11 +220,8 @@ class NMEAGenerator:
 
     @classmethod
     def gga(cls, data: dict, timestamp: datetime | None = None) -> str:
-        """Generate $GPGGA sentence (position fix)."""
-        if timestamp is None:
-            timestamp = datetime.utcnow()
-
-        time_str = timestamp.strftime("%H%M%S")
+        """Generate $GPGGA sentence (position fix). The timestamp is UTC."""
+        time_str = cls._time(timestamp)
         lat_dms, lat_dir = cls._dms_from_decimal(data["lat"], is_lat=True)
         lon_dms, lon_dir = cls._dms_from_decimal(data["lon"], is_lat=False)
 
@@ -264,12 +236,9 @@ class NMEAGenerator:
 
     @classmethod
     def rmc(cls, data: dict, timestamp: datetime | None = None) -> str:
-        """Generate $GPRMC sentence (position, speed, course)."""
-        if timestamp is None:
-            timestamp = datetime.utcnow()
-
-        time_str = timestamp.strftime("%H%M%S")
-        date_str = timestamp.strftime("%d%m%y")
+        """Generate $GPRMC sentence (position, speed, course). The timestamp is UTC."""
+        time_str = cls._time(timestamp)
+        date_str = timestamp.strftime("%d%m%y") if timestamp else ""
 
         # Status: A=active, V=void
         status = "A" if data.get("lat") and data.get("lon") else "V"
@@ -302,7 +271,8 @@ class MCODEConverter:
         self.parser = MCodeParser() if parser_type == "mcode" else GPSPrintParser()
         self.running = False
         self.is_windows = platform.system() == "Windows"
-        self.debug_file = self._get_debug_file_path()
+        self.debug_file = str(debug_file())
+        self.clock = GpsClock()
         self.tcp_server = None
         self.tcp_clients = []
         self.serial_data_lines = []  # Buffer of all serial data lines (max 1000)
@@ -322,12 +292,7 @@ class MCODEConverter:
             print(f"MCODE converter: manual position mode, TCP server on port {self.TCP_PORT}", file=sys.stderr)
             while self.running:
                 try:
-                    now = datetime.now(datetime.now().astimezone().tzinfo)
-                    gga = NMEAGenerator.gga(self.manual_position, now)
-                    rmc = NMEAGenerator.rmc(self.manual_position, now)
-                    self._write_debug_info("manual position", self.manual_position, gga, rmc)
-                    self._send_to_clients(gga)
-                    self._send_to_clients(rmc)
+                    self._publish("manual position", self.manual_position, self.clock.computer_time())
                     time.sleep(1)
                 except Exception as e:
                     print(f"Manual mode error: {e}", file=sys.stderr)
@@ -387,20 +352,7 @@ class MCODEConverter:
                         parsed = self.parser.feed(data)
 
                         if parsed:
-                            # Use GPS timestamp if available, otherwise use current time
-                            if parsed.get('timestamp'):
-                                now = parsed['timestamp']
-                            else:
-                                now = datetime.now(datetime.now().astimezone().tzinfo)
-                            gga = NMEAGenerator.gga(parsed, now)
-                            rmc = NMEAGenerator.rmc(parsed, now)
-
-                            # Store raw data for debugging
-                            self._write_debug_info(data, parsed, gga, rmc)
-
-                            # Send to all connected TCP clients
-                            self._send_to_clients(gga)
-                            self._send_to_clients(rmc)
+                            self._publish(data, parsed, self._receiver_time(parsed))
                     else:
                         time.sleep(0.01)
                 except Exception as e:
@@ -432,10 +384,21 @@ class MCODEConverter:
             print(f"Failed to open output: {e}", file=sys.stderr)
             return sys.stdout
 
-    def _get_debug_file_path(self) -> str:
-        """Get path for debug file."""
-        temp_dir = Path(os.environ.get("TEMP") if self.is_windows else "/tmp")
-        return str(temp_dir / "mcode_debug.json")
+    def _receiver_time(self, parsed: dict) -> dict:
+        """UTC of a set from the receiver."""
+        tow = parsed.get("tow")
+        if tow == 0 and not (parsed["lat"] or parsed["lon"]):
+            tow = None  # all zero: a receiver that knows nothing yet, not the start of a week
+        return self.clock.resolve(tow, parsed.get("week"))
+
+    def _publish(self, raw: str, parsed: dict, time_info: dict):
+        """Send one set. Both sentences carry the same time, so gpsd treats them as one fix."""
+        utc = parse_utc(time_info["utc"])
+        gga = NMEAGenerator.gga(parsed, utc)
+        rmc = NMEAGenerator.rmc(parsed, utc)
+        self._write_debug_info(raw, parsed, gga, rmc, time_info)
+        self._send_to_clients(gga)
+        self._send_to_clients(rmc)
 
     def _add_serial_data(self, data: str):
         """Add incoming serial data to buffer (max 1000 lines)."""
@@ -447,19 +410,14 @@ class MCODEConverter:
         if len(self.serial_data_lines) > 1000:
             self.serial_data_lines = self.serial_data_lines[-1000:]
 
-    def _write_debug_info(self, raw_line: str, parsed: dict, nmea_gga: str, nmea_rmc: str):
+    def _write_debug_info(self, raw_line: str, parsed: dict, nmea_gga: str, nmea_rmc: str, time_info: dict):
         """Write debug info to JSON file."""
         try:
-            # Make a copy of parsed_fields and convert non-JSON-serializable types
-            serializable_fields = dict(parsed)
-            if "timestamp" in serializable_fields and isinstance(serializable_fields["timestamp"], datetime):
-                # Convert datetime to ISO format string for JSON
-                serializable_fields["timestamp"] = serializable_fields["timestamp"].isoformat()
-
             debug_info = {
                 "timestamp": datetime.now().isoformat(),
                 "raw_mcode": raw_line,
-                "parsed_fields": serializable_fields,
+                "parsed_fields": parsed,
+                "time": time_info,
                 "nmea_gga": nmea_gga.strip(),
                 "nmea_rmc": nmea_rmc.strip(),
                 "serial_data_buffer": self.serial_data_lines[-100:],  # Include last 100 lines for performance

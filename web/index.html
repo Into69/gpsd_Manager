@@ -124,9 +124,26 @@
                         <span class="status-label">Climb</span>
                         <span class="status-value" id="gps-climb">--</span>
                     </div>
+                    <div class="subhead">Time</div>
                     <div class="status-row">
-                        <span class="status-label">Time (UTC)</span>
+                        <span class="status-label">GPS time (UTC)</span>
                         <span class="status-value" id="gps-time">--</span>
+                    </div>
+                    <div class="status-row">
+                        <span class="status-label">GPS time (local)</span>
+                        <span class="status-value" id="gps-time-local">--</span>
+                    </div>
+                    <div class="status-row" title="Compared with GPS. Includes the 0.2 to 1 s a line takes to arrive.">
+                        <span class="status-label">Computer clock</span>
+                        <span class="status-value" id="gps-clock-diff">--</span>
+                    </div>
+                    <div class="status-row">
+                        <span class="status-label">Network time</span>
+                        <span class="status-value" id="gps-network-time">--</span>
+                    </div>
+                    <div class="status-row" title="MCODE receivers do not send the week. Without network time it follows from the last known time, which must be less than about 6 days old.">
+                        <span class="status-label">GPS week from</span>
+                        <span class="status-value" id="gps-week-source">--</span>
                     </div>
                 </div>
                 <div>
