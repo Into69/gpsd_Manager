@@ -56,6 +56,20 @@ logging.getLogger('asyncio').setLevel(logging.WARNING)
 # Core gpsd management
 # ---------------------------------------------------------------------------
 
+# What the API accepts as a device: anything else could add settings or options for gpsd, which runs as root
+DEVICE_NAME = re.compile(r"(/dev/|(tcp|udp|gpsd|ntrip|dgpsip|nmea2000)://)[A-Za-z0-9_\[][A-Za-z0-9._:/@#=+~%\[\]-]*", re.ASCII)
+
+
+def check_devices(devices) -> str | None:
+    """What is wrong with a list of devices for gpsd, or None."""
+    if not isinstance(devices, list):
+        return "Devices must be a list"
+    for device in devices:
+        if not isinstance(device, str) or not DEVICE_NAME.fullmatch(device) or ".." in device:
+            return f"Not a valid device: {str(device)[:100]!r}"
+    return None
+
+
 @dataclass
 class GpsdStatus:
     installed: bool = False
@@ -522,6 +536,11 @@ class GpsdManager:
             return self._write_config_locked(devices)
 
     def _write_config_locked(self, devices: list[str] | None) -> tuple[bool, str]:
+        # Also for names that were in the file already: nothing may end the quotes or start an option
+        for device in devices or []:
+            if not re.fullmatch(r"[!#%-&(-\[\]-_a-~]+", device) or device.startswith("-"):
+                return False, f"Not a valid device: {device[:100]!r}"
+
         conf = Path(self.GPSD_CONF_PATH)
 
         active_flags = [f for f, v in self.options.items() if v["enabled"]]
@@ -1535,6 +1554,9 @@ async def api_set_devices(request: Request):
     """Set the GPS device paths."""
     body = await request.json()
     paths = body.get("devices", [])
+    problem = check_devices(paths)
+    if problem:
+        return {"success": False, "message": problem}
     ok, msg = await asyncio.to_thread(manager.set_devices, paths)
     return {"success": ok, "message": msg}
 
