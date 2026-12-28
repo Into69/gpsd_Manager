@@ -30,6 +30,8 @@ from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 
+__version__ = "1.0.0"  # shown in the title bar: raise it with every release
+
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
 
@@ -1334,7 +1336,7 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(converter_manager.shutdown)
 
 
-app = FastAPI(title="GPSD Manager", lifespan=lifespan)
+app = FastAPI(title="GPSD Manager", version=__version__, lifespan=lifespan)
 
 templates_dir = Path(__file__).parent / "web"
 templates = Jinja2Templates(directory=str(templates_dir))
@@ -1345,7 +1347,7 @@ app.mount("/static", StaticFiles(directory=str(templates_dir)), name="static")
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return templates.TemplateResponse(request, "index.html")
+    return templates.TemplateResponse(request, "index.html", {"version": __version__})
 
 
 # --- API ---

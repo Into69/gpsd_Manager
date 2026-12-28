@@ -3,12 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>GPSD Manager</title>
+    <title>GPSD Manager {{ version }}</title>
     <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
     <header>
-        <h1>GPSD Manager</h1>
+        <h1>GPSD Manager <span class="version">v{{ version }}</span></h1>
         <div class="header-status-group">
             <span id="conn-pill" class="conn-pill"><span class="dot"></span>Connecting…</span>
             <span id="header-service"></span>
