@@ -9,7 +9,7 @@ User=@USER@
 SupplementaryGroups=dialout
 WorkingDirectory=@APP@
 Environment=PYTHONUNBUFFERED=1
-ExecStart=@PYTHON@ -m uvicorn gpsd_manager:app --host 0.0.0.0 --port 8000 --log-level warning
+ExecStart=@PYTHON@ -m uvicorn gpsd_manager:app --host 0.0.0.0 --port 8000 --log-level warning --timeout-graceful-shutdown 3
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
