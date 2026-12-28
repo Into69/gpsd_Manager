@@ -21,6 +21,7 @@ GPS_UTC_LEAP_SECONDS = 18
 PROGRAM_EPOCH_UNIX = 1798416000  # 2026-12-28: this program did not exist before
 REFERENCE_SLACK_S = 12 * 3600  # the reference itself may be this much ahead
 SAVE_INTERVAL_S = 600
+CHRONY_REFID = b"GPS"  # as in deploy/chrony-gps.conf
 STUCK_AFTER_S = 2.5  # one set arrives per second: a time of week older than this has stopped
 
 
@@ -56,7 +57,16 @@ def network_time_synced() -> bool | None:
         first = r.stdout.strip().splitlines()[:1]
         value = first[0].rpartition(b":")[2].strip()[:1] if first else b""
         return value != b"3" if value.isdigit() else None
-    return r.stdout.strip() == b"yes"
+    return r.stdout.strip() == b"yes" and not _chrony_follows_gps()
+
+
+def _chrony_follows_gps() -> bool:
+    """Whether chrony takes the time from gpsd: then the clock proves nothing about the GPS week."""
+    try:
+        r = subprocess.run(["chronyc", "-c", "tracking"], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and r.stdout.split(b",")[1:2] == [CHRONY_REFID]
 
 
 class GpsClock:

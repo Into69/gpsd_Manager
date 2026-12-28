@@ -50,6 +50,14 @@ bash deploy/install.sh
 
 Run it as your normal user, with the packages of `requirements.txt` installed (in `.venv`, for example). It adds a systemd service and a sudo rule that allows starting, stopping, restarting and checking gpsd and writing `/etc/default/gpsd`, and nothing else. Existing files that differ are kept in `/var/backups/gpsd-manager/`. The log: `journalctl -u gpsd-manager`.
 
+### Setting the computer's clock from GPS (Linux, optional)
+
+```bash
+bash deploy/clock-from-gps.sh on      # off undoes it, status shows chrony's sources
+```
+
+It installs chrony, which prefers network time and uses the GPS when there is none, to a few tenths of a second. The limit on whole weeks under *Date and time* applies to the clock too, until there is a network. On a computer with KrakenSDR it switches the service `krakensdr-clock` off, as only one program may set the clock.
+
 ## Configuration
 
 The app reads and writes gpsd configuration from `/etc/default/gpsd`. Writing to this file requires appropriate permissions (root or passwordless sudo).
@@ -145,7 +153,7 @@ gps_time.py          - UTC from the GPS time of week
 average.py           - Average position
 health.py            - The health summary
 storage.py           - Where settings and data are kept
-deploy/              - systemd service, sudo rule and install script
+deploy/              - systemd service, sudo rule, chrony settings and install scripts
 tests/               - Tests: pip install pytest, then run pytest
 web/index.html       - Web interface (single-page, self-contained)
 requirements.txt     - Python dependencies

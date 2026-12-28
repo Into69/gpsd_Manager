@@ -164,3 +164,24 @@ def test_api_reports_gps_time(monkeypatch):
     shown = stream.snapshot()["gps_time"]
     assert (shown["utc"], shown["week_source"], shown["network_synced"]) == \
         ("2026-12-28T15:28:09Z", "last known", False)
+
+
+@pytest.mark.parametrize("synced, chrony, expected", [
+    (b"yes\n", b"C0000201,192.0.2.1,3,1798471689.0\n", True),
+    (b"yes\n", b"47505300,GPS,1,1798471689.0\n", False),  # the clock follows this receiver
+    (b"yes\n", None, True),  # no chrony
+    (b"no\n", b"00000000,,0,0.0\n", False),
+])
+def test_network_time_is_not_gps_time(monkeypatch, synced, chrony, expected):
+    import gps_time
+
+    def run(cmd, **_):
+        if cmd[0] == "timedatectl":
+            return type("R", (), {"returncode": 0, "stdout": synced})
+        if chrony is None:
+            raise FileNotFoundError
+        return type("R", (), {"returncode": 0, "stdout": chrony})
+
+    monkeypatch.setattr(gps_time, "IS_WINDOWS", False)
+    monkeypatch.setattr(gps_time.subprocess, "run", run)
+    assert gps_time.network_time_synced() is expected
