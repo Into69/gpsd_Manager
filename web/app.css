@@ -119,6 +119,7 @@ header h1 { font-size: 1.25rem; font-weight: 600; }
     font-weight: 500;
     transition: background 0.15s;
 }
+a.btn { text-decoration: none; }
 .btn:hover { background: var(--border); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-green { border-color: #166534; background: #052e16; color: var(--green); }

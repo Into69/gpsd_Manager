@@ -15,10 +15,11 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -624,11 +625,14 @@ class MCODEConverterManager:
     GPSD_CONNECT_S = 3  # gpsd gets this long to connect by itself
     GPSD_RETRY_S = 15  # longer than systemd's limit of 5 starts in 10 s
     GPSD_TRIES = 3
+    RAW_KEEP_S = 600
+    RAW_MAX_LINES = 20000
 
     def __init__(self):
         self.process: subprocess.Popen | None = None
         self.process_mode: str | None = None  # "serial" or "manual"
         self.converter_state: dict = {}  # what the converter last reported
+        self.raw_lines: deque[tuple[float, float, str]] = deque()  # monotonic and Unix time of arrival, line
         self.errors: list[str] = []
         self.serial_port: str = "/dev/ttyUSB0"
         self.baudrate: int = 9600
@@ -735,10 +739,23 @@ class MCODEConverterManager:
                 state = json.loads(line)
             except ValueError:
                 continue
-            if process is self.process:
+            if "line" in state:
+                self._keep_raw_line(state["received"], state["line"])
+            elif process is self.process:
                 self.converter_state = state
                 ready.set()
         ready.set()
+
+    def _keep_raw_line(self, received: float, line: str):
+        now = time.monotonic()
+        self.raw_lines.append((now, received, line))
+        while now - self.raw_lines[0][0] > self.RAW_KEEP_S or len(self.raw_lines) > self.RAW_MAX_LINES:
+            self.raw_lines.popleft()
+
+    def raw_data(self) -> str:
+        """The receiver's lines of the last minutes, each after the computer's time of its arrival."""
+        return "".join(f"{datetime.fromtimestamp(received, timezone.utc):%Y-%m-%dT%H:%M:%S.%f}"[:-4] + f"Z {line}\n"
+                       for _, received, line in list(self.raw_lines))
 
     def _log_converter_output(self, process: subprocess.Popen, last_lines: deque):
         """Read and log converter subprocess stderr output."""
@@ -1415,6 +1432,14 @@ def api_rescan_devices():
 def api_converter_status():
     """Get MCODE converter status."""
     return converter_manager.get_status()
+
+
+@app.get("/api/converter/raw", response_class=PlainTextResponse)
+def api_converter_raw():
+    """Download what the receiver sent during the last 10 minutes."""
+    name = f"receiver-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.txt"
+    return PlainTextResponse(converter_manager.raw_data(),
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @app.post("/api/converter/start")

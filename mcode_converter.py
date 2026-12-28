@@ -407,6 +407,7 @@ class MCODEConverter:
         lines = self.lines.feed(data)
         for line in lines:
             self._add_serial_line(line)
+            print(json.dumps({"line": line, "received": round(time.time(), 2)}), flush=True)
             parsed = self.parser.feed_line(line)
             if parsed:
                 parsed["course"] = self.course.update(time.monotonic(), parsed["lat"], parsed["lon"],

@@ -100,6 +100,10 @@ Without a valid time from the receiver the time is left empty; the computer's cl
 
 GPS time is ahead of UTC by 18 leap seconds, unchanged since 2017. If another is ever announced, change `GPS_UTC_LEAP_SECONDS` in `gps_time.py`.
 
+### Raw data
+
+*Download Raw Data* (`/api/converter/raw`) gives what the receiver sent during the last 10 minutes, each line with the computer's time of arrival. A recording while driving, and one without sky view, can settle the unconfirmed fields below. It contains your position.
+
 ### MCODE Format
 
 One message, cut into parts after 63 characters, even in the middle of a number. The parts are joined with nothing in between, then split at the commas. Counted from 0:
