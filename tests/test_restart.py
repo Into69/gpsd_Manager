@@ -59,6 +59,7 @@ def test_settings_from_the_temp_folder_are_taken_over_once(gm, tmp_path):
     old = tmp_path / "temp"
     (old / "mcode_converter_config.json").write_text(json.dumps({"serial_port": "COM9", "enabled": True}))
     (old / "manual_gps_position.json").write_text(json.dumps(POSITION))
+    (old / "mcode_debug.json").write_text(json.dumps({"raw_mcode": "$MCODE2/2,9"}))  # it was running
     converters = gm.boot()
     assert converters.serial_port == "COM9" and converters.wanted_mode() == "serial"
     assert gm.manager.manual_position == POSITION

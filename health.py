@@ -1,5 +1,7 @@
 """One verdict on the whole chain: receiver, converter, gpsd, position and time."""
 
+from storage import config_dir, debug_file
+
 LINE_MAX_AGE_S = 5.0  # a set arrives every second
 FIX_MAX_AGE_S = 5.0
 
@@ -43,6 +45,8 @@ def _verdict(mode, converter, checks, gps_time, line_age_s) -> tuple[str, str]:
             return "warning", "The converter is starting. Wait a few seconds."
         if "ermission" in (converter["detail"] or ""):
             return "error", "gpsd Manager may not open the serial port. Add its user to the group dialout and restart it."
+        if converter["state"] == "unrecognised":
+            return "error", "The receiver sends data that is not recognised. Check the baud rate and data format, or click Find Receivers."
         return "error", "The receiver does not answer. Check its cable and power, and the chosen port."
     if mode == "serial" and (line_age_s is None or line_age_s > LINE_MAX_AGE_S):
         return "error", "The receiver has stopped sending. Unplug it and plug it in again."
@@ -58,8 +62,12 @@ def _verdict(mode, converter, checks, gps_time, line_age_s) -> tuple[str, str]:
         if converter["running"] and not converter["device_in_config"]:
             return "error", "gpsd does not read from the converter. Click Add to GPSD."
         return "error", "gpsd does not pass on the position yet. If this lasts over a minute, click Restart under Service Status."
+    if converter.get("save_error"):
+        return "warning", f"It works, but will not after a restart: settings cannot be saved in {config_dir()}. Check its permissions and free space."
     if mode == "manual":
-        return "warning", "A position entered by hand is in use, with the time of this computer. Clear it to use the receiver."
+        return "warning", "A position entered by hand is in use, and the time is not from GPS. Clear it to use the receiver."
     if mode == "serial" and not gps_time["trusted"]:
         return "warning", "The time of day is right, but the date may be off by whole weeks. Connect to a network once to settle it."
+    if converter.get("file_error"):
+        return "warning", f"It works, but other programs cannot read {debug_file()}. Delete that file: it probably belongs to another user."
     return "ok", "Everything works."

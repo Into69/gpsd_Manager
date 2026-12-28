@@ -156,10 +156,9 @@ def test_manual_position_uses_labelled_utc(make_converter):
 
 def test_api_reports_gps_time(monkeypatch):
     import gpsd_manager
-    from storage import debug_file, write_json
     stream = gpsd_manager.GpsdStream()
     assert stream.snapshot()["gps_time"]["utc"] is None
-    write_json(debug_file(), {"time": {"utc": "2026-12-28T15:28:09Z", "week_source": "last known"}})
+    stream.receiver.receive({"time": {"utc": "2026-12-28T15:28:09Z", "week_source": "last known"}})
     stream.network_synced = False
     shown = stream.snapshot()["gps_time"]
     assert (shown["utc"], shown["week_source"], shown["network_synced"]) == \

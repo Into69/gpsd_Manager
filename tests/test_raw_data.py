@@ -8,7 +8,8 @@ def test_converter_passes_on_every_line(make_converter, capsys):
     converter = make_converter()
     converter._receive(SAMPLE[:50])
     converter._receive(SAMPLE[50:])
-    assert [json.loads(line)["line"] for line in capsys.readouterr().out.splitlines()] == LINES
+    assert [json.loads(line)["line"] for line in capsys.readouterr().out.splitlines()
+            if "line" in json.loads(line)] == LINES
 
 
 def test_download(gm, monkeypatch):

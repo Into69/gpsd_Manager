@@ -60,6 +60,8 @@ def gm(monkeypatch, tmp_path):
     monkeypatch.setattr(gpsd_manager, "IS_LINUX", True)
     monkeypatch.setattr(gpsd_manager.GpsdManager, "MANUAL_POSITION_FILE", tmp_path / "manual_position.json")
     monkeypatch.setattr(gpsd_manager.MCODEConverterManager, "CONFIG_FILE", tmp_path / "converter.json")
+    monkeypatch.setattr(gpsd_manager, "debug_file", lambda: tmp_path / "temp" / "mcode_debug.json")
+    monkeypatch.setattr(gpsd_manager, "gps_stream", gpsd_manager.GpsdStream())
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "temp"))
     (tmp_path / "temp").mkdir()
 

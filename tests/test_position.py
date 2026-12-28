@@ -189,10 +189,9 @@ def test_debug_file_for_other_programs(make_converter):
 
 def test_api_gives_accuracy_and_no_invented_speed():
     import gpsd_manager
-    from storage import debug_file, write_json
     stream = gpsd_manager.GpsdStream()
     stream._handle_message({"class": "TPV", "mode": 3, "speed": 0.0})
-    write_json(debug_file(), {"parsed_fields": {"h_accuracy_m": 2.957, "speed_ms": None}})
+    stream.receiver.receive({"parsed_fields": {"h_accuracy_m": 2.957, "speed_ms": None}})
     snapshot = stream.snapshot()
     assert snapshot["h_accuracy_m"] == 2.957
     assert snapshot["speed"] is None

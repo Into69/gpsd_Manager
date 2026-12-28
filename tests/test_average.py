@@ -58,8 +58,7 @@ def test_moved_receiver(average):
     ({"lat": 45.1, "lon": -76.2, "alt": 61.1}, 0),  # entered by hand
 ])
 def test_only_the_receivers_own_positions(gm, monkeypatch, parsed, count):
-    from storage import debug_file, write_json
-    write_json(debug_file(), {"parsed_fields": parsed, "time": {"utc": "2026-12-28T15:28:09Z"}})
+    gm.gps_stream.receiver.receive({"parsed_fields": parsed, "time": {"utc": "2026-12-28T15:28:09Z"}})
     monkeypatch.setattr(gm, "position_average", PositionAverage())
     gm.position_average.start(1)
     gm.sample_position()

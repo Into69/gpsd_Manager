@@ -13,6 +13,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 
 from gps_time import GpsClock, parse_utc
 from storage import debug_file
@@ -279,11 +280,17 @@ class NMEAGenerator:
                              f"{speed_knots},{course},{date},,")
 
 
+class UnrecognisedData(OSError):
+    """The receiver sends something, but no complete sets."""
+
+
 class MCODEConverter:
     """Main converter: reads GPS data from serial, outputs NMEA."""
 
     TCP_PORT = 2948
-    NO_DATA_TIMEOUT_S = 10  # the receiver sends every second: open the port again after this
+    NO_DATA_TIMEOUT_S = 10  # the receiver sends a set every second: open the port again after this
+    FILE_TRIES = 5  # one failed write can be another program reading the file (Windows)
+    CHRONY_GPS = Path("/etc/chrony/gpsd-manager.conf")  # exists while chrony uses gpsd's time
     MAX_PAUSE_S = 30
 
     def __init__(self, port: str, baudrate: int = 9600, output_path: str | None = None, output_mode: str = "auto", manual_position: dict | None = None, parser_type: str = "mcode"):
@@ -303,6 +310,7 @@ class MCODEConverter:
         self.tcp_server = None
         self.tcp_clients = []
         self._reported = None
+        self._file_failures, self._file_error = 0, None
         self.serial_data_lines = []  # Buffer of all serial data lines (max 1000)
 
     def run(self) -> int:
@@ -329,10 +337,10 @@ class MCODEConverter:
         """Tell gpsd Manager, on standard output, when something changed."""
         if state is None:
             state, error = self._reported[:2] if self._reported else ("starting", None)
-        status = (state, error, len(self.tcp_clients))
+        status = (state, error, len(self.tcp_clients), self._file_error)
         if status != self._reported:
             self._reported = status
-            print(json.dumps(dict(zip(("state", "error", "clients"), status))), flush=True)
+            print(json.dumps(dict(zip(("state", "error", "clients", "file_error"), status))), flush=True)
 
     def _pause(self, seconds: float):
         """Wait, but let gpsd connect meanwhile."""
@@ -345,8 +353,15 @@ class MCODEConverter:
         """Output NMEA from manually set position via TCP."""
         self._report("manual")
         while self.running:
-            self._publish("manual position", self.manual_position, self.clock.computer_time())
+            self._publish("manual position", self.manual_position, self._manual_time())
             self._pause(1)
+
+    def _manual_time(self) -> dict:
+        """The computer's time, but none if gpsd passes it to chrony: the clock would follow itself."""
+        info = self.clock.computer_time()
+        if self.CHRONY_GPS.exists():
+            info.update(utc=None, local=None)
+        return info
 
     def _run_serial_mode(self):
         """Read from the receiver. If it is missing or goes away, keep trying to open it again."""
@@ -354,17 +369,18 @@ class MCODEConverter:
         pause = 1
         while self.running:
             ser = None
-            self._got_line = False
+            self._got_set = False
             try:
                 ser = serial.Serial(self.port, self.baudrate, timeout=0.2, write_timeout=2)
                 self._enable_receiver(ser)
                 self._read_receiver(ser)
             except Exception as e:  # pyserial also lets termios.error and others through
-                if self._got_line:
+                if self._got_set:
                     pause = 1
-                if not self._reported or self._reported[0] != "waiting":
+                state = "unrecognised" if isinstance(e, UnrecognisedData) else "waiting"
+                if not self._reported or self._reported[0] != state:
                     print(f"Waiting for the receiver on {self.port}: {e}", file=sys.stderr)
-                self._report("waiting", str(e))
+                self._report(state, str(e))
             finally:
                 if ser:
                     try:
@@ -388,24 +404,29 @@ class MCODEConverter:
             time.sleep(pause)
 
     def _read_receiver(self, ser):
-        """Convert until the port fails or nothing arrives any more."""
-        last_line = time.monotonic()
+        """Convert until the port fails or no sets arrive any more."""
+        last_set = time.monotonic()
+        other_data = False
         while self.running:
             data = ser.read(ser.in_waiting or 1)
             if data and self._receive(data):
-                last_line = time.monotonic()
-                if not self._got_line:
+                last_set, other_data = time.monotonic(), False
+                if not self._got_set:
                     print(f"Receiving from {self.port}", file=sys.stderr)
-                self._got_line = True
+                self._got_set = True
                 self._report("receiving")
-            elif time.monotonic() - last_line > self.NO_DATA_TIMEOUT_S:
+            elif time.monotonic() - last_set > self.NO_DATA_TIMEOUT_S:
+                if other_data:
+                    raise UnrecognisedData("the receiver sends data in another format or at another speed")
                 raise OSError("no data from the receiver")
+            elif data:
+                other_data = True
             self._check_clients()
 
     def _receive(self, data: bytes) -> int:
-        """Handle whatever arrived; only complete lines count. Returns their number."""
-        lines = self.lines.feed(data)
-        for line in lines:
+        """Handle whatever arrived; only complete lines count. Returns the number of complete sets."""
+        sets = 0
+        for line in self.lines.feed(data):
             self._add_serial_line(line)
             print(json.dumps({"line": line, "received": round(time.time(), 2)}), flush=True)
             parsed = self.parser.feed_line(line)
@@ -413,7 +434,8 @@ class MCODEConverter:
                 parsed["course"] = self.course.update(time.monotonic(), parsed["lat"], parsed["lon"],
                                                       parsed.get("h_accuracy_m"))
                 self._publish(line, parsed, self._receiver_time(parsed))
-        return len(lines)
+                sets += 1
+        return sets
 
     def _receiver_time(self, parsed: dict) -> dict:
         """UTC of a set from the receiver."""
@@ -437,24 +459,29 @@ class MCODEConverter:
         del self.serial_data_lines[:-1000]
 
     def _write_debug_info(self, raw_line: str, parsed: dict, nmea_gga: str, nmea_rmc: str, time_info: dict):
-        """Write debug info to JSON file."""
+        """Give a set to gpsd Manager, on standard output, and to other programs, in a JSON file."""
+        debug_info = {
+            "timestamp": datetime.now().isoformat(),
+            "raw_mcode": raw_line,
+            "parsed_fields": parsed,
+            "time": time_info,
+            "nmea_gga": nmea_gga.strip(),
+            "nmea_rmc": nmea_rmc.strip(),
+        }
+        print(json.dumps({"data": debug_info}), flush=True)
         try:
-            debug_info = {
-                "timestamp": datetime.now().isoformat(),
-                "raw_mcode": raw_line,
-                "parsed_fields": parsed,
-                "time": time_info,
-                "nmea_gga": nmea_gga.strip(),
-                "nmea_rmc": nmea_rmc.strip(),
-                "serial_data_buffer": self.serial_data_lines[-100:],  # Include last 100 lines for performance
-            }
+            debug_info["serial_data_buffer"] = self.serial_data_lines[-100:]  # Include last 100 lines for performance
             # Write to temp file first, then atomically rename to avoid partial reads
             temp_file = str(self.debug_file) + ".tmp"
             with open(temp_file, "w") as f:
                 json.dump(debug_info, f, indent=2)
             os.replace(temp_file, self.debug_file)
-        except Exception:
-            pass  # Silently ignore debug write errors
+            self._file_failures, self._file_error = 0, None
+        except OSError as e:
+            self._file_failures += 1
+            if self._file_failures == self.FILE_TRIES:
+                self._file_error = str(e)
+                print(f"Cannot write {self.debug_file}: {e}", file=sys.stderr)
 
     def _start_tcp_server(self):
         """Start TCP server to accept GPSD connections. Raises OSError if the port is taken."""

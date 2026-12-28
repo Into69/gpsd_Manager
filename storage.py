@@ -42,7 +42,7 @@ def write_json(path: Path, data):
     os.replace(temp, path)
 
 
-def take_over(path: Path, old_name: str):
+def take_over(path: Path, old_name: str, convert=lambda data: data):
     """Copy a setting from the temp folder, where older versions kept it, unless `path` exists."""
     old = Path(tempfile.gettempdir()) / old_name
     try:
@@ -50,6 +50,6 @@ def take_over(path: Path, old_name: str):
             return  # everyone can put files there: only trust our own
         data = read_json(old)
         if data is not None:
-            write_json(path, data)
+            write_json(path, convert(data))
     except OSError:
         pass

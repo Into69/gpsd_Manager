@@ -88,6 +88,7 @@ curl -X POST -H 'Content-Type: application/json' http://localhost:8000/api/conve
 - If the receiver is unplugged or silent, the page shows *Waiting for the receiver*. The port is tried again after 1 to 30 seconds.
 - On Linux the port is saved under its `/dev/serial/by-id/` name, as `ttyACM0` can become `ttyACM1`.
 - gpsd does not connect again by itself after the converter has restarted, and it ends if it starts before the converter. gpsd Manager then restarts it, but not if it is already receiving or was stopped.
+- A manual position is sent with the computer's time. Once the clock is set from GPS (see above) it is sent without a time, or the clock would follow itself.
 - A manual position replaces all of gpsd's devices while it is in use. They return when it is cleared.
 
 Settings are in `~/.config/gpsd-manager/` (Windows: `%APPDATA%\gpsd-manager\`).

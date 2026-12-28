@@ -607,11 +607,11 @@ function formatAge(s) {
 // ---------------------------------------------------------------------------
 async function scanMCodePorts() {
     const select = document.getElementById('mcode-port');
-    select.innerHTML = '<option>Scanning...</option>';
+    select.innerHTML = '<option value="">Scanning...</option>';
 
     const data = await api('GET', 'devices');
     if (!data.devices || data.devices.length === 0) {
-        select.innerHTML = '<option>No serial ports found</option>';
+        select.innerHTML = '<option value="">No serial ports found</option>';
         return;
     }
 
@@ -620,7 +620,7 @@ async function scanMCodePorts() {
     const availableDevices = data.devices.filter(d => !usedDevices.has(d.path));
 
     if (availableDevices.length === 0) {
-        select.innerHTML = '<option>No available ports (all in use)</option>';
+        select.innerHTML = '<option value="">No available ports (all in use)</option>';
         return;
     }
 
@@ -753,6 +753,7 @@ async function refreshMCodeStatus() {
         const labels = {
             receiving: 'Enabled', manual: 'Manual position',
             waiting: 'Waiting for the receiver', starting: 'Starting',
+            unrecognised: 'Data not recognised',
         };
         const working = data.state === 'receiving' || data.state === 'manual';
         statusEl.className = 'badge ' + (working ? 'badge-green' : 'badge-yellow');
