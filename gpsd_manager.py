@@ -4,6 +4,7 @@ import asyncio
 import glob
 import json
 import logging
+import logging.handlers
 import os
 import platform
 import re
@@ -38,7 +39,8 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler(log_file),
+        # delay: on Windows a file that a second process also has open cannot be renamed
+        logging.handlers.RotatingFileHandler(log_file, maxBytes=1_000_000, backupCount=1, delay=True),
         logging.StreamHandler(sys.stderr)
     ]
 )

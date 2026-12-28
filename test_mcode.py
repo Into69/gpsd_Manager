@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test MCODE parsing and NMEA conversion."""
+"""Test MCODE parsing and NMEA conversion. The coordinates are invented."""
 
 from mcode_converter import MCodeParser, NMEAGenerator
 from datetime import datetime, timezone
