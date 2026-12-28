@@ -7,6 +7,7 @@ A web-based management interface for a local [gpsd](https://gpsd.io/) instance, 
 - **Health** - One sentence on whether everything works and what to do if not, also at `/api/health`
 - **Service Control** - Start, stop, and restart gpsd via systemctl
 - **Live GPS Data** - Real-time position, altitude, speed, heading, satellite count, SNR, and DOP values (updates every second)
+- **Receiver Recognition** - Listens on the free serial ports and tells MCODE, GPS Print, u-blox and NMEA apart
 - **Device Management** - Scan for available serial/USB GPS devices and configure them as sources
 - **Options** - Toggle gpsd flags (`-n`, `-N`, `-G`, `-b`) with support for combined flags (e.g. `-Gn`)
 - **Config Persistence** - Save options and devices to `/etc/default/gpsd`
@@ -73,7 +74,7 @@ For GPS receivers that output proprietary MCODE format (not standard NMEA):
 
 ### Usage
 1. Connect the receiver to a USB port
-2. In *Custom GPS Receiver* choose the serial port, baud rate and data format, and click **Enable**
+2. In *Custom GPS Receiver* click **Find Receivers** and **Choose**, or choose the serial port, baud rate and data format yourself. Then click **Enable**. Finding only listens; an MCODE receiver that is still switched off sends nothing until you click **Ask for MCODE** beside it
 3. On Linux gpsd is set up to read from the converter, and the data appears under *GPSD Information*. gpsd itself does not run on Windows; the converter does.
 
 Or with the API:
@@ -151,6 +152,7 @@ gpsd_manager.py      - Application (FastAPI server + gpsd management logic)
 mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
 gps_time.py          - UTC from the GPS time of week
 average.py           - Average position
+detect.py            - Recognises receivers
 health.py            - The health summary
 storage.py           - Where settings and data are kept
 deploy/              - systemd service, sudo rule, chrony settings and install scripts

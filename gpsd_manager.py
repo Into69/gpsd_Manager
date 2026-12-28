@@ -23,6 +23,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+import detect
 import health
 from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
@@ -828,7 +829,7 @@ class MCODEConverterManager:
     def _check_gpsd_connected(self):
         """Restart gpsd if it has not connected to a new converter by itself.
 
-        gpsd (measured with 3.22) ends if it starts before the converter listens, as it may at boot,
+        gpsd (measured with 3.20 and 3.22) ends if it starts before the converter listens, as it may at boot,
         and does not connect again after the converter was restarted.
         """
         if self._gpsd_check_at is None or time.monotonic() < self._gpsd_check_at:
@@ -1246,6 +1247,52 @@ def run_startup_checks() -> dict:
     return report
 
 
+_detecting = threading.Lock()
+
+
+def find_receivers(ask: str | None = None) -> dict:
+    """Listen on all free serial ports, or ask the one at `ask` for MCODE."""
+    if not _detecting.acquire(blocking=False):
+        return {"success": False, "message": "Already searching", "receivers": [], "suggested": None}
+    try:
+        in_use = {os.path.realpath(d): "gpsd" for d in manager.get_configured_devices() if d.startswith("/")}
+        if converter_manager.process_mode == "serial" and converter_manager.is_running():
+            in_use[os.path.realpath(converter_manager.serial_port)] = "the converter"
+        ports = {}
+        for device in manager.discover_devices():
+            path = device["path"]
+            # Built-in ports (ttyS) exist without hardware behind them, pps has no data
+            if not path.startswith(("/dev/ttyS", "/dev/pps")):
+                ports.setdefault(os.path.realpath(path), device)
+        # Two programs reading one port would each get half of the data
+        free = [device["path"] for real, device in ports.items() if real not in in_use]
+        if ask is not None:
+            if ask not in free:
+                return {"success": False, "message": f"{ask} is missing or in use", "receivers": [], "suggested": None}
+            found = [detect.probe(ask, ask=True)]
+        else:
+            found = detect.probe_all(free)
+    finally:
+        _detecting.release()
+
+    descriptions = {device["path"]: device["description"] for device in ports.values()}
+    receivers = [{**r, **detect.FORMATS.get(r["format"], {"label": None, "use": None}),
+                  "description": descriptions[r["path"]], "in_use": None} for r in found]
+    if ask is None:
+        receivers += [{"path": ports[real]["path"], "description": ports[real]["description"], "format": None,
+                       "label": None, "use": None, "in_use": user} for real, user in in_use.items() if real in ports]
+    order = list(detect.FORMATS)
+    known = sorted((r for r in receivers if r["format"]), key=lambda r: order.index(r["format"]))
+    if known:
+        message = f"Found a receiver on {known[0]['path']}: {known[0]['label']}"
+    elif any(r["in_use"] for r in receivers):
+        message = "No other receiver found"
+    else:
+        message = "No receiver recognised" if receivers else "No serial ports found"
+    return {"success": True, "message": message, "receivers": receivers,
+            "suggested": known[0]["path"] if known else None}
+
+
 def sample_position():
     """Give the current position, from the converter or else from gpsd, to the average."""
     snapshot = gps_stream.snapshot()
@@ -1404,6 +1451,13 @@ async def api_set_devices(request: Request):
     paths = body.get("devices", [])
     ok, msg = await asyncio.to_thread(manager.set_devices, paths)
     return {"success": ok, "message": msg}
+
+
+@app.post("/api/receivers/detect")
+async def api_find_receivers(request: Request):
+    """Recognise receivers by listening. {"ask": port} also sends that port the command for MCODE."""
+    ask = (await request.json()).get("ask")
+    return await asyncio.to_thread(find_receivers, ask)
 
 
 @app.get("/api/options")

@@ -282,6 +282,11 @@
                     <span id="mcode-platform" style="margin-left:0.5rem; font-size:0.75rem; color:var(--text-dim);"></span>
                 </span>
             </div>
+            <div class="btn-group btn-tight">
+                <button class="btn btn-blue" id="detect-btn" onclick="findReceivers()"
+                        title="Listens on all free serial ports for a few seconds">Find Receivers</button>
+            </div>
+            <ul class="device-list" id="detected-receivers"></ul>
             <div class="status-row">
                 <span class="status-label">Serial Port</span>
                 <div style="display:flex; gap:0.5rem; align-items:center;">
@@ -295,7 +300,8 @@
                 <span class="status-label">Baud Rate</span>
                 <div style="display:flex; gap:0.5rem; align-items:center;">
                     <select id="mcode-baudrate" style="flex:1;">
-                        <option value="9600">9600</option>
+                        <option value="4800">4800</option>
+                        <option value="9600" selected>9600</option>
                         <option value="19200">19200</option>
                         <option value="38400">38400</option>
                         <option value="57600">57600</option>

@@ -671,6 +671,61 @@ async function saveConverterConfig() {
     }
 }
 
+let detectedReceivers = [];
+
+async function findReceivers(askIndex) {
+    const ask = askIndex === undefined ? null : detectedReceivers[askIndex].path;
+    const btn = document.getElementById('detect-btn');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>Listening...';
+    try {
+        const data = await api('POST', 'receivers/detect', { ask });
+        toast(data.message, data.success ? 'success' : 'error');
+        if (!data.success) return;
+        if (ask === null) detectedReceivers = data.receivers;
+        else detectedReceivers[askIndex] = data.receivers[0];
+        renderReceivers(data.suggested);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Find Receivers';
+    }
+}
+
+function renderReceivers(suggested) {
+    document.getElementById('detected-receivers').innerHTML = detectedReceivers.map((r, i) => {
+        let what = 'format not recognised', button = '';
+        if (r.format) {
+            what = `${r.label}, ${r.baudrate} baud`;
+            button = `<button class="btn${r.path === suggested ? ' btn-green' : ''}" onclick="useReceiver(${i})">Choose</button>`;
+        } else if (r.in_use) {
+            what = `in use by ${r.in_use}`;
+        } else if (r.error) {
+            what = r.error;
+        } else if (r.silent) {
+            what = 'sends nothing';
+            button = `<button class="btn" onclick="findReceivers(${i})" title="Sends 'mcode atak enable'. Only for a receiver: other devices may react to it.">Ask for MCODE</button>`;
+        }
+        return `<li class="device-item"><div style="flex:1;"><span class="device-path">${escapeHtml(r.path)}</span>
+            <div class="device-desc">${escapeHtml(r.description || '')} ${escapeHtml(what)}</div></div>${button}</li>`;
+    }).join('');
+}
+
+function useReceiver(index) {
+    const r = detectedReceivers[index];
+    if (r.use === 'converter') {
+        const port = document.getElementById('mcode-port');
+        if (![...port.options].some(o => o.value === r.path)) port.add(new Option(r.path, r.path));
+        port.value = r.path;
+        document.getElementById('mcode-baudrate').value = r.baudrate;
+        document.getElementById('mcode-parser-type').value = r.format;
+        toast(converterWanted ? 'Filled in. Click Disable, then Enable to change to it.' : 'Filled in. Click Enable to use it.');
+    } else {
+        const box = [...document.querySelectorAll('.device-checkbox')].find(c => c.value === r.path);
+        if (box) box.checked = true;
+        toast('gpsd reads this receiver itself. It is ticked under GPS Devices: click Apply Selected, then restart gpsd.');
+    }
+}
+
 let converterWanted = false;  // the user has switched it on, whether or not it runs right now
 
 async function refreshMCodeStatus() {
