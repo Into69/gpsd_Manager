@@ -19,6 +19,7 @@ SECONDS_PER_WEEK = 604800
 # if a new one is announced (IERS Bulletin C), change it here.
 GPS_UTC_LEAP_SECONDS = 18
 PROGRAM_EPOCH_UNIX = 1798416000  # 2026-12-28: this program did not exist before
+FIRST_WEEK, WEEK_SPAN = 2451, 1024  # the receiver's own week must be within 1024 weeks (20 years) of that date
 REFERENCE_SLACK_S = 12 * 3600  # the reference itself may be this much ahead
 SAVE_INTERVAL_S = 600
 CHRONY_REFID = b"GPS"  # as in deploy/chrony-gps.conf
@@ -107,7 +108,7 @@ class GpsClock:
         if not valid_tow(tow) or self._stuck(tow):
             return info
 
-        if week is not None and gps_to_unix(week, tow) >= PROGRAM_EPOCH_UNIX - REFERENCE_SLACK_S:
+        if week is not None and FIRST_WEEK <= week < FIRST_WEEK + WEEK_SPAN and gps_to_unix(week, tow) >= PROGRAM_EPOCH_UNIX - REFERENCE_SLACK_S:
             unix, week_source, trusted = gps_to_unix(week, tow), "receiver", True
         elif synced:
             unix, week_source, trusted = resolve_week(tow, clock), "network", True

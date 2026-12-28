@@ -30,7 +30,7 @@ from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 
-__version__ = "1.0.1"  # shown in the title bar: raise it with every release
+__version__ = "1.0.2"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -664,6 +664,7 @@ class MCODEConverterManager:
     GPSD_CONNECT_S = 3  # gpsd gets this long to connect by itself
     GPSD_RETRY_S = 15  # longer than systemd's limit of 5 starts in 10 s
     GPSD_TRIES = 3
+    SETUP_PAUSE_S, SETUP_TRIES = 5, 7  # setting up gpsd: again after 5, 10, 20 ... s, for about 5 minutes
     GPSD_DATA_S = 8  # gpsd must pass on the converter's data within this time
     OLD_RAN_S = 120  # an old version that wrote data this recently was running until the update
     RAW_KEEP_S = 600
@@ -692,6 +693,7 @@ class MCODEConverterManager:
         self._gpsd_check_at: float | None = None
         self._gpsd_tries = 0
         self._gpsd_setup_due = False  # the user's request was not finished: gpsd is not set up yet
+        self._gpsd_setup_failures, self._gpsd_setup_at = 0, 0.0
         self._data_since: float | None = None  # when this converter's first set arrived
         self._load_config()
 
@@ -876,6 +878,8 @@ class MCODEConverterManager:
                         running_since = running_since or now
                         if now - running_since > 60:
                             pause = 1
+                        if self._gpsd_setup_due and now >= self._gpsd_setup_at:
+                            self._finish_gpsd_setup()
                         self._check_gpsd_connected()
                     elif mode and now >= next_try:
                         if self.process is not None:
@@ -896,13 +900,24 @@ class MCODEConverterManager:
         return self._data_since is not None and gps_stream.converter_seen_at > self._data_since
 
     def _finish_gpsd_setup(self) -> tuple[bool, str]:
+        """Set gpsd up for the converter. If that fails, the supervisor tries again."""
         self._gpsd_setup_due = False
         if not IS_LINUX:
             return True, ""
         ok, msg = self.add_to_gpsd_config()
-        if not ok:
-            self._error(f"gpsd does not use the converter: {msg}")
+        if ok:
+            self.errors.clear()
+            return ok, msg
+        self._error(f"gpsd does not use the converter: {msg}")
+        self._gpsd_setup_failures += 1
+        if self._gpsd_setup_failures < self.SETUP_TRIES:
+            self._gpsd_setup_due = True
+            self._gpsd_setup_at = time.monotonic() + self.SETUP_PAUSE_S * 2 ** (self._gpsd_setup_failures - 1)
         return ok, msg
+
+    def cancel_gpsd_setup(self):
+        """The user has stopped gpsd: do not start it again."""
+        self._gpsd_setup_due = False
 
     def _expect_gpsd(self):
         self._gpsd_check_at, self._gpsd_tries = time.monotonic() + self.GPSD_CONNECT_S, 0
@@ -993,6 +1008,7 @@ class MCODEConverterManager:
                 ok, "Converter stopped" if ok else f"Converter stopped, but gpsd's devices were not restored: {msg}")
 
     def _start_and_connect(self, mode: str) -> tuple[bool, str]:
+        self._gpsd_setup_failures = 0
         ok, msg = self._spawn(mode)
         if not ok:
             self._gpsd_setup_due = True
@@ -1061,6 +1077,7 @@ class MCODEConverterManager:
         with self._lock:
             if not self.is_running():
                 return False, "Converter not running"
+            self._gpsd_setup_due = False
             current = manager.get_configured_devices()
             others = [d for d in current if not self._is_converter_device(d)]
             if self.process_mode == "manual":
@@ -1107,6 +1124,11 @@ class ReceiverData:
 
     def clear(self):
         self._latest = None
+
+    def arrival(self) -> float | None:
+        """When the latest set arrived. Tells sets apart, also those without a time."""
+        latest = self._latest
+        return latest[0] if latest else None
 
     def current(self) -> dict | None:
         latest = self._latest
@@ -1400,16 +1422,17 @@ def find_receivers(ask: str | None = None) -> dict:
 
 def sample_position():
     """Give the current position, from the converter or else from gpsd, to the average."""
+    arrival = gps_stream.receiver.arrival()
     snapshot = gps_stream.snapshot()
     parsed = snapshot["receiver"]
     if parsed:
         if parsed.get("has_fix"):  # a position entered by hand has no such entry
-            position_average.add(snapshot["gps_time"]["utc"], parsed["lat"], parsed["lon"], parsed["alt"])
+            position_average.add(arrival, parsed["lat"], parsed["lon"], parsed["alt"])
     elif snapshot["connected"] and (snapshot["fix_age_s"] or 99) < 3 and snapshot["lat"] is not None \
             and converter_manager.wanted_mode() != "manual":
         # The manual position is sent as height above sea level
         alt = snapshot["alt_msl"] if snapshot["alt_msl"] is not None else snapshot["alt"]
-        position_average.add(snapshot["time"], snapshot["lat"], snapshot["lon"], alt)
+        position_average.add(snapshot["time"] or gps_stream.last_fix_at, snapshot["lat"], snapshot["lon"], alt)
 
 
 async def feed_average():
@@ -1524,6 +1547,7 @@ def api_start():
 @app.post("/api/stop")
 def api_stop():
     """Stop gpsd."""
+    converter_manager.cancel_gpsd_setup()
     ok, msg = manager.stop()
     return {"success": ok, "message": msg}
 
