@@ -141,3 +141,38 @@ def test_other_websites_cannot_send(setup):
     assert not send(b"text/plain")
     assert FakeSerial.opened[0].written == b""
     assert send(b"application/json")
+
+
+@pytest.mark.parametrize("noise", [b"", b"something else\r\n"])
+def test_commands_reach_a_receiver_without_position_messages(make_converter, monkeypatch, capsys, noise):
+    """The converter tries again after longer and longer pauses. The port must be usable in them."""
+    class Receiver(FakeSerial):
+        def reset_input_buffer(self):
+            self.waiting = noise
+
+        def flush(self):
+            pass
+
+        def write(self, data):
+            self.written += data
+
+    import mcode_converter
+    FakeSerial.opened = []
+    monkeypatch.setattr(mcode_converter.serial, "Serial", Receiver)
+    converter = make_converter()
+    converter._check_clients = converter._report  # no server
+    converter.NO_DATA_TIMEOUT_S = 0.05
+    monkeypatch.setattr(converter, "_enable_receiver", lambda ser: ser.reset_input_buffer())
+    converter.running = True
+    import threading
+    thread = threading.Thread(target=converter._run_serial_mode)
+    thread.start()
+    try:
+        assert wait_for(lambda: converter._reported and converter._reported[0] in ("waiting", "unrecognised"))
+        assert converter._reported[-1]  # the port is open
+        converter.commands.put("version\r\n")
+        assert wait_for(lambda: FakeSerial.opened[0].written == b"version\r\n", 0.8)  # within the first pause
+    finally:
+        converter.running = False
+        thread.join(3)
+    assert '"sent": false' not in capsys.readouterr().out

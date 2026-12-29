@@ -1101,7 +1101,7 @@ function renderTerminalState(data) {
     if (data.offline) {
         hint = 'gpsd Manager does not answer.';
     } else if (data.via === 'converter') {
-        hint = `${data.port}, through the converter. If the position messages stop for 10 seconds, it switches them on again. To prevent that, click Disable first.`;
+        hint = data.detail ? `${data.port}: ${data.detail}` : `${data.port}, through the converter. If the position messages stop for 10 seconds, it switches them on again. To prevent that, click Disable first.`;
     } else if (data.via === 'port') {
         hint = `${data.port}, ${data.baudrate} baud`;
     }

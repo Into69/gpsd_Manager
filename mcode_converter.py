@@ -281,7 +281,11 @@ class NMEAGenerator:
                              f"{speed_knots},{course},{date},,")
 
 
-class UnrecognisedData(OSError):
+class NoSets(OSError):
+    """The port works, but nothing arrives."""
+
+
+class UnrecognisedData(NoSets):
     """The receiver sends something, but no complete sets."""
 
 
@@ -311,6 +315,7 @@ class MCODEConverter:
         self.tcp_server = None
         self.tcp_clients = []
         self._reported = None
+        self._port_open = False
         self._file_failures, self._file_error = 0, None
         self.commands: queue.SimpleQueue[str] = queue.SimpleQueue()  # for the receiver, from the terminal
         self.serial_data_lines = []  # Buffer of all serial data lines (max 1000)
@@ -339,10 +344,10 @@ class MCODEConverter:
         """Tell gpsd Manager, on standard output, when something changed."""
         if state is None:
             state, error = self._reported[:2] if self._reported else ("starting", None)
-        status = (state, error, len(self.tcp_clients), self._file_error)
+        status = (state, error, len(self.tcp_clients), self._file_error, self._port_open)
         if status != self._reported:
             self._reported = status
-            print(json.dumps(dict(zip(("state", "error", "clients", "file_error"), status))), flush=True)
+            print(json.dumps(dict(zip(("state", "error", "clients", "file_error", "port_open"), status))), flush=True)
 
     def _pause(self, seconds: float):
         """Wait, but let gpsd connect meanwhile."""
@@ -375,6 +380,7 @@ class MCODEConverter:
             self._got_set = False
             try:
                 ser = serial.Serial(self.port, self.baudrate, timeout=0.2, write_timeout=2)
+                self._port_open = True
                 self._enable_receiver(ser)
                 self._read_receiver(ser)
             except Exception as e:  # pyserial also lets termios.error and others through
@@ -383,15 +389,32 @@ class MCODEConverter:
                 state = "unrecognised" if isinstance(e, UnrecognisedData) else "waiting"
                 if not self._reported or self._reported[0] != state:
                     print(f"Waiting for the receiver on {self.port}: {e}", file=sys.stderr)
+                self._port_open = isinstance(e, NoSets)
                 self._report(state, str(e))
+                if self._port_open:
+                    self._keep_open(ser, pause)
             finally:
                 if ser:
                     try:
                         ser.close()
                     except Exception:
                         pass
-            self._pause(pause)
+            if not self._port_open:
+                self._pause(pause)
             pause = min(pause * 2, self.MAX_PAUSE_S)
+
+    def _keep_open(self, ser, seconds: float):
+        """Wait before the port is opened again, but let the user talk to the receiver meanwhile."""
+        end = time.monotonic() + seconds
+        try:
+            while self.running and time.monotonic() < end:
+                self._check_clients()
+                self._send_commands(ser)
+                if self._receive(ser.read(ser.in_waiting or 1)):
+                    return
+        except Exception as e:
+            self._port_open = False
+            self._report("waiting", str(e))
 
     def _enable_receiver(self, ser):
         """Switch the wanted messages on and the others off."""
@@ -438,7 +461,7 @@ class MCODEConverter:
             elif time.monotonic() - last_set > self.NO_DATA_TIMEOUT_S:
                 if other_data:
                     raise UnrecognisedData("the receiver sends data in another format or at another speed")
-                raise OSError("no data from the receiver")
+                raise NoSets("no data from the receiver")
             elif data:
                 other_data = True
             self._check_clients()

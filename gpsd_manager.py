@@ -31,7 +31,7 @@ from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 from terminal import LINE_ENDS, SerialTerminal, check_command
 
-__version__ = "1.1.0"  # shown in the title bar: raise it with every release
+__version__ = "1.1.1"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -1064,6 +1064,7 @@ class MCODEConverterManager:
             "debug": self._read_debug_info() if state in ("receiving", "manual") else None,
             "save_error": self.save_error,
             "file_error": reported.get("file_error"),
+            "port_open": bool(reported.get("port_open")),
             "errors": self.errors[-5:],
         }
 
@@ -1746,9 +1747,10 @@ def _is_json(request: Request) -> bool:
 def api_terminal(after: int = 0):
     """What was sent to and received from the receiver after this id, and how it is connected."""
     if converter_manager.reads_receiver():
-        state = converter_manager.get_status()["state"]
+        status = converter_manager.get_status()
         connection = {"via": "converter", "port": converter_manager.serial_port,
-                      "baudrate": converter_manager.baudrate, "ready": state in ("receiving", "unrecognised", "starting")}
+                      "baudrate": converter_manager.baudrate, "ready": status["port_open"],
+                      "detail": status["detail"] or (status["errors"] or [None])[-1]}
     elif serial_terminal.is_open():
         connection = {"via": "port", "port": serial_terminal.port, "baudrate": serial_terminal.baudrate, "ready": True}
     else:
