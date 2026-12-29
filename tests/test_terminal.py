@@ -162,7 +162,6 @@ def test_commands_reach_a_receiver_without_position_messages(make_converter, mon
     converter = make_converter()
     converter._check_clients = converter._report  # no server
     converter.NO_DATA_TIMEOUT_S = 0.05
-    monkeypatch.setattr(converter, "_enable_receiver", lambda ser: ser.reset_input_buffer())
     converter.running = True
     import threading
     thread = threading.Thread(target=converter._run_serial_mode)

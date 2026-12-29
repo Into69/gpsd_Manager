@@ -1,8 +1,9 @@
 """UTC from the GPS time of week.
 
-An MCODE receiver sends the second of the GPS week but not which week it is. The week follows from
+MCODE messages have the second of the GPS week but not which week it is. The receiver's GPS Print
+messages have the week, one too high (measured in August and December 2026). Without them it follows from
 a reference time that must be less than about 6 days old. A computer without a clock battery that
-was off for longer and has no network gets a date that is off by whole weeks; `week_source` tells.
+was off for longer and has no network then gets a date that is off by whole weeks; `week_source` tells.
 """
 
 import math
@@ -20,6 +21,9 @@ SECONDS_PER_WEEK = 604800
 GPS_UTC_LEAP_SECONDS = 18
 PROGRAM_EPOCH_UNIX = 1798416000  # 2026-12-28: this program did not exist before
 FIRST_WEEK, WEEK_SPAN = 2451, 1024  # the receiver's own week must be within 1024 weeks (20 years) of that date
+WEEK_ERROR = 1  # the receiver's week minus the true one, until network time has shown another value
+LEARN_SETS = 10  # this many sets in a row must show it
+CHANGE_SETS = 3  # a week that contradicts the earlier ones must come this often
 REFERENCE_SLACK_S = 12 * 3600  # the reference itself may be this much ahead
 SAVE_INTERVAL_S = 600
 CHRONY_REFID = b"GPS"  # as in deploy/chrony-gps.conf
@@ -34,6 +38,12 @@ def resolve_week(tow: float, reference: float) -> float:
     """Unix time of the first moment with this time of week not earlier than reference - 12 h."""
     first = gps_to_unix(0, tow)
     return first + SECONDS_PER_WEEK * math.ceil((reference - REFERENCE_SLACK_S - first) / SECONDS_PER_WEEK)
+
+
+def week_near(tow: float, unix: float) -> float:
+    """Unix time of the moment with this time of week that is nearest to `unix`."""
+    first = gps_to_unix(0, tow)
+    return first + SECONDS_PER_WEEK * round((unix - first) / SECONDS_PER_WEEK)
 
 
 def valid_tow(tow) -> bool:
@@ -81,8 +91,14 @@ class GpsClock:
         self._clock, self._monotonic, self._synced = clock, monotonic, synced
         self._sync_state, self._sync_checked = None, None
         saved = read_json(self.state_file)
-        saved = saved.get("unix") if isinstance(saved, dict) else None
-        self.good = saved if isinstance(saved, (int, float)) else None  # last trusted time
+        saved = saved if isinstance(saved, dict) else {}
+        self.good = saved.get("unix") if isinstance(saved.get("unix"), (int, float)) else None  # last trusted time
+        self.week_error = saved.get("week_error") if saved.get("week_error") in (-1, 0, 1) else WEEK_ERROR
+        self._error_seen, self._error_count = None, 0
+        self.week_wait_s = 0.0  # no time for this long at the start, if the receiver's week may still come
+        self._first_set: float | None = None
+        self._receiver_base: float | None = None  # Unix minus monotonic time, by the receiver's week
+        self._contradictions = 0
         self._session = None  # last time of this run, trusted or not, so that weeks count on
         self._saved_at = None
         self._tow, self._tow_since = None, 0.0
@@ -100,7 +116,10 @@ class GpsClock:
         return now - self._tow_since > STUCK_AFTER_S
 
     def resolve(self, tow, week: int | None = None) -> dict:
-        """Describe the moment of this time of week. "utc" is None if there is no valid time."""
+        """Describe the moment of this time of week. "utc" is None if there is no valid time.
+
+        `week` is the receiver's, as received.
+        """
         clock = self._clock()
         synced = self.network_synced()
         info = {"source": None, "utc": None, "local": None, "week_source": None, "trusted": False,
@@ -108,10 +127,17 @@ class GpsClock:
         if not valid_tow(tow) or self._stuck(tow):
             return info
 
-        if week is not None and FIRST_WEEK <= week < FIRST_WEEK + WEEK_SPAN and gps_to_unix(week, tow) >= PROGRAM_EPOCH_UNIX - REFERENCE_SLACK_S:
-            unix, week_source, trusted = gps_to_unix(week, tow), "receiver", True
-        elif synced:
+        now = self._monotonic()
+        if self._first_set is None:
+            self._first_set = now
+        if synced:
             unix, week_source, trusted = resolve_week(tow, clock), "network", True
+            self._learn_week_error(week, tow, unix)
+            self._receiver_base = None
+        elif (by_receiver := self._by_receiver(tow, week, now)) is not None:
+            unix, week_source, trusted = by_receiver, "receiver", True
+        elif now - self._first_set < self.week_wait_s:
+            return info  # rather no time for some seconds than a wrong date
         else:
             known = [t for t in (clock, self.good, self._session, PROGRAM_EPOCH_UNIX) if t is not None]
             unix, week_source = resolve_week(tow, max(known)), "last known"
@@ -126,6 +152,34 @@ class GpsClock:
                     clock_minus_gps_s=round(clock - unix, 2))
         return info
 
+    def _by_receiver(self, tow: float, week: int | None, now: float) -> float | None:
+        """Unix time by the receiver's week, also while single sets come without it. None if it never came."""
+        base = self._receiver_base
+        if week is not None and FIRST_WEEK <= week - self.week_error < FIRST_WEEK + WEEK_SPAN:
+            unix = gps_to_unix(week - self.week_error, tow)
+            if unix >= PROGRAM_EPOCH_UNIX - REFERENCE_SLACK_S:
+                if base is None or abs(unix - now - base) < SECONDS_PER_WEEK / 2:
+                    self._contradictions = 0
+                    self._receiver_base = unix - now
+                    return unix
+                self._contradictions += 1
+                if self._contradictions >= CHANGE_SETS:
+                    self._contradictions = 0
+                    self._receiver_base = unix - now
+                    return unix
+        return None if base is None else week_near(tow, now + base)
+
+    def _learn_week_error(self, week: int | None, tow: float, unix: float):
+        """Compare the receiver's week with network time: other firmware may count differently."""
+        if week is None or not 0 <= week < 100_000:
+            return
+        error = week - round((unix - gps_to_unix(0, tow)) / SECONDS_PER_WEEK)
+        self._error_count = self._error_count + 1 if error == self._error_seen else 1
+        self._error_seen = error
+        if self._error_count >= LEARN_SETS and error in (-1, 0, 1) and error != self.week_error:
+            self.week_error = error
+            self._saved_at = None  # save it with this set
+
     def _remember(self, unix: float):
         self.good = unix
         now = self._monotonic()
@@ -133,7 +187,8 @@ class GpsClock:
             return
         self._saved_at = now
         try:
-            write_json(self.state_file, {"unix": unix, "utc": to_utc(unix).isoformat()})
+            write_json(self.state_file, {"unix": unix, "utc": to_utc(unix).isoformat(),
+                                         "week_error": self.week_error})
         except OSError:
             pass  # tried again after the next interval
 

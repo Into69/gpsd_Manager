@@ -9,6 +9,7 @@ import re
 import select
 import serial
 import socket
+import statistics
 import sys
 import threading
 import time
@@ -16,7 +17,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from gps_time import GpsClock, parse_utc
+from gps_time import SECONDS_PER_WEEK, GpsClock, parse_utc
 from storage import debug_file
 
 
@@ -79,7 +80,13 @@ class MCodeParser(Parser):
 
     The receiver cuts one long message after 63 characters, even inside a number, so the parts are
     joined with nothing in between before they are split at the commas. README.md lists the fields.
+
+    The receiver's GPS Print messages, if they arrive as well, add what MCODE lacks: the week, the HDOP and
+    the height above sea level. They follow the MCODE set of the same second, so they count for the next one.
     """
+
+    EXTRA_MAX_AGE_S = 3
+    MAX_GEOID_M = 120  # it is between -107 and 86 m everywhere
 
     PART = re.compile(r"\$(MCODE|MCODESETTINGS)(\d+)/(\d+),([^$]*)$")
 
@@ -87,10 +94,16 @@ class MCodeParser(Parser):
         super().__init__()
         self._parts: dict[str, list[str]] = {}
         self._settings: dict = {}  # of the set being received
+        self._print = GPSPrintParser()
+        self._extra: dict = {}  # the latest GPS Print set
+        self._last: dict = {}  # the latest MCODE set
+        self._geoid: deque[float] = deque(maxlen=15)  # ellipsoid height minus height above sea level, m
 
     def feed_line(self, line: str) -> dict | None:
         match = self.PART.search(line)
         if not match:
+            self._extra = self._print.feed_line(line) or self._extra
+            self._compare_heights()
             return None
         kind, number, total = match.group(1), int(match.group(2)), int(match.group(3))
         parts = self._parts.pop(kind, [])
@@ -108,7 +121,39 @@ class MCodeParser(Parser):
             self._settings = self._parse_settings(fields)
             return None
         settings, self._settings = self._settings, {}
-        return self._parse_position(fields, settings)
+        result = self._parse_position(fields, settings)
+        self._last = result or {}
+        return result and self._complete(result)
+
+    def _compare_heights(self):
+        """MCODE has the height above the ellipsoid, GPS Print the one above sea level."""
+        height, level = self._last.get("alt_hae"), self._extra.get("alt")
+        if height is None or level is None or self._last["tow"] != self._extra["tow"]:
+            return
+        self._last = {}  # each set once
+        if abs(height - level) <= self.MAX_GEOID_M:
+            self._geoid.append(height - level)
+
+    def _complete(self, data: dict) -> dict:
+        """Add what is known from the GPS Print messages."""
+        if self._geoid and data["alt_hae"] is not None:
+            separation = statistics.median(self._geoid)
+            data.update(geoid_sep=round(separation, 2), alt=round(data["alt_hae"] - separation, 3))
+        tow, extra_tow = data["tow"], self._extra.get("tow")
+        if tow is None or extra_tow is None:
+            return data
+        half = SECONDS_PER_WEEK / 2
+        age = (tow - extra_tow + half) % SECONDS_PER_WEEK - half
+        if abs(age) > self.EXTRA_MAX_AGE_S:
+            return data
+        week = self._extra["week"]
+        if tow - extra_tow < -half:  # a new week has begun since
+            week += 1
+        elif tow - extra_tow > half:
+            week -= 1
+        data.update(week=week, fix_quality=self._extra["fix_quality"],
+                    hdop=self._extra["hdop"] if data["has_fix"] else None)
+        return data
 
     @staticmethod
     def _parse_settings(fields: list[str]) -> dict:
@@ -127,7 +172,8 @@ class MCodeParser(Parser):
         return {
             "lat": lat,
             "lon": lon,
-            "alt": _number(fields, 2) if has_fix else None,
+            "alt": None,  # above sea level, once it is known how far that is from the ellipsoid here
+            "alt_hae": _number(fields, 2) if has_fix else None,
             "has_fix": has_fix,
             "h_accuracy_m": _number(fields, 4) if has_fix else None,
             "speed_ms": None,  # probably field 7, not confirmed
@@ -167,7 +213,7 @@ class GPSPrintParser(Parser):
 
         alt, hdop = value(r'ZED Alt:\s+([-\d.]+)'), value(r'HDOP:\s+([\d.]+)')
         lat, lon = _position(value(r'Lat:\s+([-\d.]+)'), value(r'Lon:\s+([-\d.]+)'))
-        fix = count(r'Fix:(\d+)')  # 0=Acquiring, 1=2D fix, 2=3D fix
+        fix = count(r'Fix:(\d+)')  # 0 none, 1 GPS, 2 corrected GPS, probably as in NMEA
         has_fix = lat is not None and fix != 0
         return {
             "lat": lat if has_fix else None,
@@ -265,7 +311,8 @@ class NMEAGenerator:
         satellites = cls._optional(data.get("satellites_used"), "02d")
         hdop = cls._optional(data.get("hdop"), ".2f")
         altitude = cls._optional(data.get("alt") if fix else None, ".1f")
-        geoid = "0,M" if altitude else ","
+        separation = cls._optional(data.get("geoid_sep") if altitude else None, ".1f")
+        geoid = f"{separation},{'M' if separation else ''}"
         return cls._sentence(f"GPGGA,{cls._time(timestamp)},{position},{int(fix)},{satellites},{hdop},"
                              f"{altitude},{'M' if altitude else ''},{geoid},,")
 
@@ -293,6 +340,12 @@ class MCODEConverter:
     """Main converter: reads GPS data from serial, outputs NMEA."""
 
     TCP_PORT = 2948
+    # The receiver saves every switching command in its flash memory, which wears out: send few of them
+    COMMANDS = {"mcode": b"mcode atak enable\r\n", "gps_print": b"gps print enable\r\n"}
+    FIRST_LOOK_S = 2.5  # a message that has not come this long after opening the port is switched off
+    MISSING_S = 10  # and one that came before, after this
+    RESEND_S, RESEND_MAX_S = 10, 3600  # if a command does not help: pauses that double
+    WEEK_WAIT_S = 6
     NO_DATA_TIMEOUT_S = 10  # the receiver sends a set every second: open the port again after this
     FILE_TRIES = 5  # one failed write can be another program reading the file (Windows)
     CHRONY_GPS = Path("/etc/chrony/gpsd-manager.conf")  # exists while chrony uses gpsd's time
@@ -310,6 +363,9 @@ class MCODEConverter:
         self.is_windows = platform.system() == "Windows"
         self.debug_file = str(debug_file())
         self.clock = GpsClock()
+        wanted = ("mcode", "gps_print") if parser_type == "mcode" else ("gps_print",)
+        self._messages = {name: {"seen": 0.0, "next": 0.0, "pause": self.RESEND_S} for name in wanted}
+        self._opened_at = 0.0
         self.course = CourseEstimator()
         self.lines = LineBuffer()
         self.tcp_server = None
@@ -374,6 +430,8 @@ class MCODEConverter:
     def _run_serial_mode(self):
         """Read from the receiver. If it is missing or goes away, keep trying to open it again."""
         self._report("starting")
+        if self.parser_type == "mcode":
+            self.clock.week_wait_s = self.WEEK_WAIT_S
         pause = 1
         while self.running:
             ser = None
@@ -381,7 +439,7 @@ class MCODEConverter:
             try:
                 ser = serial.Serial(self.port, self.baudrate, timeout=0.2, write_timeout=2)
                 self._port_open = True
-                self._enable_receiver(ser)
+                self._start_listening(ser)
                 self._read_receiver(ser)
             except Exception as e:  # pyserial also lets termios.error and others through
                 if self._got_set:
@@ -390,6 +448,9 @@ class MCODEConverter:
                 if not self._reported or self._reported[0] != state:
                     print(f"Waiting for the receiver on {self.port}: {e}", file=sys.stderr)
                 self._port_open = isinstance(e, NoSets)
+                if not self._port_open:  # it may come back as another receiver, or without its settings
+                    for message in self._messages.values():
+                        message.update(next=0.0, pause=self.RESEND_S)
                 self._report(state, str(e))
                 if self._port_open:
                     self._keep_open(ser, pause)
@@ -410,25 +471,37 @@ class MCODEConverter:
             while self.running and time.monotonic() < end:
                 self._check_clients()
                 self._send_commands(ser)
+                self._switch_on_missing(ser)
                 if self._receive(ser.read(ser.in_waiting or 1)):
                     return
         except Exception as e:
             self._port_open = False
             self._report("waiting", str(e))
 
-    def _enable_receiver(self, ser):
-        """Switch the wanted messages on and the others off."""
+    def _start_listening(self, ser):
         ser.reset_input_buffer()  # old lines would count as arriving now
         self.lines = LineBuffer()
-        if self.parser_type == "gps_print":
-            commands = ("mcode atak disable", 0.2), ("gps print enable", 0.5)
-        else:
-            commands = ("gps print disable", 0.2), ("mcode atak enable", 0.5)
-        for command, pause in commands:
-            ser.write(f"{command}\r\n".encode())
+        self._opened_at = time.monotonic()
+
+    def _note_message(self, line: str):
+        name = "mcode" if MCodeParser.PART.search(line) else "gps_print" if line.startswith("[GPS TIME]") else None
+        if name in self._messages:
+            self._messages[name].update(seen=time.monotonic(), next=0.0, pause=self.RESEND_S)
+
+    def _switch_on_missing(self, ser):
+        """Switch on the wanted messages that do not arrive. The others are left as they are."""
+        for name, message in self._messages.items():
+            now = time.monotonic()
+            came = message["seen"] >= self._opened_at
+            missing = now - (message["seen"] if came else self._opened_at)
+            if missing <= (self.MISSING_S if came else self.FIRST_LOOK_S) or now < message["next"]:
+                continue
+            command = self.COMMANDS[name]
+            ser.write(command)
             ser.flush()
-            print(json.dumps({"command": command, "sent": True}), flush=True)
-            time.sleep(pause)
+            message.update(next=now + message["pause"], pause=min(message["pause"] * 2, self.RESEND_MAX_S))
+            print(json.dumps({"command": command.decode().strip(), "sent": True}), flush=True)
+            time.sleep(0.2)
 
     def _send_commands(self, ser):
         """Send what the user typed, exactly as it is. Without a port, say that it was not sent."""
@@ -451,6 +524,7 @@ class MCODEConverter:
         other_data = False
         while self.running:
             self._send_commands(ser)
+            self._switch_on_missing(ser)
             data = ser.read(ser.in_waiting or 1)
             if data and self._receive(data):
                 last_set, other_data = time.monotonic(), False
@@ -470,6 +544,7 @@ class MCODEConverter:
         """Handle whatever arrived; only complete lines count. Returns the number of complete sets."""
         sets = 0
         for line in self.lines.feed(data):
+            self._note_message(line)
             self._add_serial_line(line)
             print(json.dumps({"line": line, "received": round(time.time(), 2)}), flush=True)
             parsed = self.parser.feed_line(line)

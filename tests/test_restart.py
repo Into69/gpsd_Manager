@@ -194,6 +194,8 @@ def running(make_converter, monkeypatch):
     monkeypatch.setattr(MCODEConverter, "TCP_PORT", 0)
     monkeypatch.setattr(MCODEConverter, "MAX_PAUSE_S", 0.2)
     monkeypatch.setattr(MCODEConverter, "NO_DATA_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(MCODEConverter, "FIRST_LOOK_S", 0.1)
+    monkeypatch.setattr(MCODEConverter, "RESEND_S", 0.1)
     converter = make_converter()
     del converter._send_to_clients  # the real one
     thread = threading.Thread(target=converter.run)
@@ -226,7 +228,7 @@ def test_receiver_is_found_again(running):
             except BlockingIOError:
                 break
         client.settimeout(5)
-    assert FakePort.commands.count(b"mcode atak enable\r\n") == 2
+    assert b"mcode atak enable\r\n" not in FakePort.commands  # it arrived by itself
     client.close()
     assert wait_for(lambda: running._reported[2] == 0)
 

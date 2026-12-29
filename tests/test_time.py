@@ -70,7 +70,7 @@ def test_weeks_count_on_while_running_without_network(make_clock):
 
 
 def test_receiver_week_wins_and_leap_seconds_count(make_clock):
-    info = make_clock(0)[0].resolve(TOW + 0.25, week=2451)
+    info = make_clock(0)[0].resolve(TOW + 0.25, week=2452)  # one too high, as the receiver sends it
     assert info["utc"].startswith("2026-12-28T15:28:09.25")
     assert info["week_source"] == "receiver"
 
@@ -139,7 +139,7 @@ def test_no_time_of_week_leaves_time_empty(make_converter):
 
 def test_gps_print_time(make_converter):
     converter = make_converter("gps_print", unix=0, synced=False)
-    converter._receive(b"[GPS TIME] week=2451 tow=142107.00 gps_sec=1\n"
+    converter._receive(b"[GPS TIME] week=2452 tow=142107.00 gps_sec=1\n"
                        b"ZED Alt: 61.1 Lat: 45.1 Lon: -76.2 HDOP: 0.9 Fix:2 SV:12\n")
     assert fields(converter.sent[1])[9] + fields(converter.sent[1])[1] == "281226152809.00"
 

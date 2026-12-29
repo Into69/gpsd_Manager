@@ -26,11 +26,12 @@ def test_sample(make_converter):
     converter._receive(SAMPLE)
     gga, rmc = map(fields, converter.sent)
     assert gga == ["$GPGGA", "152809.00", "4506.000000", "N", "07612.000000", "W", "1", "14", "",
-                   "61.1", "M", "0", "M", "", ""]
+                   "", "", "", "", "", ""]  # the height above sea level is not known from MCODE alone
     assert rmc == ["$GPRMC", "152809.00", "A", "4506.000000", "N", "07612.000000", "W", "", "",
                    "281226", "", ""]
     parsed = debug(converter)["parsed_fields"]
     assert parsed["h_accuracy_m"] == 2.957
+    assert (parsed["alt"], parsed["alt_hae"]) == (None, 61.114)
     assert parsed["mgrs"] == "18T UR 12345 67890"
     assert parsed["raw_fields"] == {"MCODE 3": "0", "MCODE 6": "5", "MCODE 7": "0.029",
                                     "MCODESETTINGS 1": "3", "MCODESETTINGS 8": "33", "MCODESETTINGS 9": "24"}

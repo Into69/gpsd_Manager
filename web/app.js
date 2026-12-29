@@ -803,7 +803,7 @@ async function refreshMCodeStatus() {
 
             // Organize fields into categories
             const categories = {
-                'Position': ['lat', 'lon', 'alt', 'h_accuracy_m', 'course'],
+                'Position': ['lat', 'lon', 'alt', 'alt_hae', 'geoid_sep', 'h_accuracy_m', 'course'],
                 'Quality': ['fix_quality', 'hdop', 'satellites_used'],
                 'Time': ['week', 'tow', 'gps_sec'],
             };
@@ -811,13 +811,15 @@ async function refreshMCodeStatus() {
             const fieldLabels = {
                 'lat': 'Latitude',
                 'lon': 'Longitude',
-                'alt': 'Altitude',
+                'alt': 'Altitude (sea level)',
+                'alt_hae': 'Altitude (ellipsoid)',
+                'geoid_sep': 'Geoid Separation',
                 'h_accuracy_m': 'Horizontal Accuracy',
                 'course': 'Course',
                 'fix_quality': 'Fix Quality',
                 'hdop': 'HDOP',
                 'satellites_used': 'Satellites',
-                'week': 'GPS Week',
+                'week': 'GPS Week (as received)',
                 'tow': 'Time of Week',
                 'gps_sec': 'GPS Seconds',
             };
@@ -835,6 +837,8 @@ async function refreshMCodeStatus() {
                 'lat': (v) => `${Math.abs(v).toFixed(5)}° ${v >= 0 ? 'N' : 'S'}`,
                 'lon': (v) => `${Math.abs(v).toFixed(5)}° ${v >= 0 ? 'E' : 'W'}`,
                 'alt': (v) => `${v.toFixed(2)} m`,
+                'alt_hae': (v) => `${v.toFixed(2)} m`,
+                'geoid_sep': (v) => `${v.toFixed(2)} m`,
                 'h_accuracy_m': (v) => `${v.toFixed(2)} m`,
                 'course': (v) => `${v.toFixed(1)}°`,
                 'hdop': (v) => `${v.toFixed(2)}`,
@@ -888,7 +892,7 @@ async function refreshMCodeStatus() {
                     document.getElementById('mcode-datetime').textContent = datetimeVal;
 
                     // Fix quality
-                    const fixMap = { 0: 'Acquiring', 1: '2D Fix', 2: '3D Fix' };
+                    const fixMap = { 0: 'No fix', 1: 'GPS', 2: 'GPS with corrections' };
                     let fixVal = '--';
                     if (parsed.fix_quality === undefined || parsed.fix_quality === null) {
                         if (parsed.has_fix !== undefined) fixVal = parsed.has_fix ? 'Fix' : 'No fix';

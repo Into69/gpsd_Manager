@@ -69,7 +69,8 @@ The app reads and writes gpsd configuration from `/etc/default/gpsd`. Writing to
 For GPS receivers that output proprietary MCODE format (not standard NMEA):
 
 ### How it works
-- Switches the receiver's messages on (`mcode atak enable` or `gps print enable`) and reads them from the serial port
+- Reads the receiver's messages from the serial port. With the data format *MCODE* it uses both kinds: MCODE for the position, and GPS Print for the week, the HDOP and the height above sea level
+- Switches a kind on (`mcode atak enable`, `gps print enable`) only if it does not arrive, and leaves it on: the receiver saves every such command in its flash memory, which wears out. If a command does not help, it is repeated after 10 seconds, then with pauses that double, up to 1 hour
 - Converts them to standard NMEA sentences (GGA for position, RMC for date and time)
 - Offers them on TCP port 2948 of this computer (`tcp://127.0.0.1:2948`), for gpsd or any other program that reads NMEA over TCP
 
@@ -102,15 +103,17 @@ For a fixed installation, *Average Receiver Position* under *Manual GPS Position
 
 ### Date and time
 
-gpsd gets the receiver's own time, in UTC. MCODE receivers send the GPS time of week but **not which week it is**. The page and `/api/gps` (`gps_time.week_source`) tell where the week comes from:
+gpsd gets the receiver's own time, in UTC. MCODE messages have the GPS time of week but **not which week it is**. The GPS Print messages have the week, but **one too high**, which is corrected. Whenever there is network time the two are compared, and if other firmware counts differently, that is remembered. The page and `/api/gps` (`gps_time.week_source`) tell where the week comes from:
 
 | `week_source` | Meaning |
 |---|---|
 | `network` | The computer's clock follows network time. Certain. |
-| `receiver` | The receiver sends the week ("GPS Print" format). |
+| `receiver` | From the receiver's GPS Print messages, corrected. |
 | `last known` | From the latest of the computer's clock, the last good time (saved every 10 minutes in the settings folder) and the date of this program version. |
 
-**Limit:** a computer without a clock battery that was off for more than about 6 days and has no network gets a date that is off by whole weeks, until it has network time again. The time of day is right all the same. A computer clock that is ahead by more than 12 hours, without network time, can also give a wrong week.
+At the start, the time is left empty for up to 6 seconds while the receiver's week is awaited.
+
+**Limit:** without GPS Print messages, a computer without a clock battery that was off for more than about 6 days and has no network gets a date that is off by whole weeks, until it has network time again. The time of day is right all the same. A computer clock that is ahead by more than 12 hours, without network time, can also give a wrong week.
 
 Without a valid time from the receiver the time is left empty; the computer's clock is never used in its place. Only a position entered by hand is sent with the computer's clock, and labelled as such.
 
@@ -136,7 +139,7 @@ One message, cut into parts after 63 characters, even in the middle of a number.
 | `$MCODE` | Meaning |
 |---|---|
 | 0, 1 | Latitude, longitude (decimal degrees) |
-| 2 | Altitude (m); above sea level or ellipsoid is unknown |
+| 2 | Altitude (m) above the ellipsoid: it differs from the one in GPS Print by the geoid separation |
 | 4 | Horizontal accuracy (m), likely |
 | 5 | GPS time of week (s) |
 | 3, 6, 7 | Not confirmed: shown on the page as received |
@@ -147,12 +150,22 @@ One message, cut into parts after 63 characters, even in the middle of a number.
 | 7 | Satellites used, probably |
 | 1, 8, 9 | Not confirmed: shown on the page as received |
 
+### GPS Print Format
+
+```
+[GPS TIME] week=2452 tow=142107.000 gps_sec= lo=0x00000000 hi=0x00000000
+ZED Alt: 95.70000  Lat: 45.10000  Lon: -76.20000  HDOP: 0.71  Fix:1  SV:12
+```
+
+The week is one too high. The altitude is above sea level. `Fix` is probably as in NMEA: 0 none, 1 GPS, 2 GPS with corrections. The position has only 5 decimals, about 1 m.
+
 ### What gpsd gets
 
 Only what the receiver states, otherwise the field is empty:
 
 - **Speed** is not sent, as no field is confirmed to hold it. gpsd itself then reports `0`; `/api/gps` reports `null`.
 - **Course** is calculated from successive positions, while moving at least 10 m and three times the accuracy within 10 seconds. It disappears within 10 seconds of stopping. Walking or poor accuracy may be too slow for one.
+- **Altitude** is sent above sea level, with the geoid separation, from which gpsd calculates the height above the ellipsoid. With MCODE it is left empty until GPS Print messages have shown the difference, usually for a second or two; without them it stays empty, and gpsd reports a 2D fix.
 - **Accuracy** in metres is in `/api/gps` as `h_accuracy_m`. NMEA has no field for it that gpsd passes on.
 - **No fix** is sent as such (GGA quality 0, RMC status `V`), without a position.
 

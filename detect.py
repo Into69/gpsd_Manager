@@ -57,15 +57,15 @@ def classify(data: bytes) -> str | None:
 
 
 def _listen(ser, seconds: float) -> tuple[bytes, str | None]:
-    data, end = b"", time.monotonic() + seconds
+    data, found, end = b"", None, time.monotonic() + seconds
     while time.monotonic() < end:
         new = ser.read(ser.in_waiting or 1)
         if new:
             data = (data + new)[-8192:]
-            found = classify(data)
-            if found:
-                return data, found
-    return data, None
+            found = classify(data) or found
+            if found and found != "gps_print":  # MCODE may come from the same receiver, and has more
+                break
+    return data, found
 
 
 def probe(port: str, ask: bool = False) -> dict:

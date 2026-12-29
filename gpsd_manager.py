@@ -31,7 +31,7 @@ from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 from terminal import LINE_ENDS, SerialTerminal, check_command
 
-__version__ = "1.1.1"  # shown in the title bar: raise it with every release
+__version__ = "1.2.0"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"

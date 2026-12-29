@@ -8,9 +8,9 @@ from average import PositionAverage
 from test_restart import POSITION, wait_for
 
 
-@pytest.mark.parametrize("week", [10_000_000, 10 ** 400, 2451 + 1024])
+@pytest.mark.parametrize("week", [10_000_000, 10 ** 400, 2452 + 1024])
 def test_impossible_week(make_converter, week):
-    converter = make_converter("gps_print")
+    converter = make_converter("gps_print", synced=False)
     converter._receive(f"[GPS TIME] week={week} tow=142107 gps_sec=1\n"
                        "ZED Alt: 61.1 Lat: 45.1 Lon: -76.2 HDOP: 0.9 Fix:2 SV:12\n".encode())
     rmc = converter.sent[1].split(",")
