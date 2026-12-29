@@ -4,6 +4,7 @@ import json
 import math
 import os
 import platform
+import queue
 import re
 import select
 import serial
@@ -311,6 +312,7 @@ class MCODEConverter:
         self.tcp_clients = []
         self._reported = None
         self._file_failures, self._file_error = 0, None
+        self.commands: queue.SimpleQueue[str] = queue.SimpleQueue()  # for the receiver, from the terminal
         self.serial_data_lines = []  # Buffer of all serial data lines (max 1000)
 
     def run(self) -> int:
@@ -347,6 +349,7 @@ class MCODEConverter:
         end = time.monotonic() + seconds
         while self.running and time.monotonic() < end:
             self._check_clients()
+            self._send_commands(None)
             time.sleep(0.1)
 
     def _run_manual_mode(self):
@@ -401,13 +404,30 @@ class MCODEConverter:
         for command, pause in commands:
             ser.write(f"{command}\r\n".encode())
             ser.flush()
+            print(json.dumps({"command": command, "sent": True}), flush=True)
             time.sleep(pause)
+
+    def _send_commands(self, ser):
+        """Send what the user typed, exactly as it is. Without a port, say that it was not sent."""
+        while True:
+            try:
+                command = self.commands.get_nowait()
+            except queue.Empty:
+                return
+            sent = False
+            try:
+                if ser:
+                    ser.write(command.encode())
+                    sent = True
+            finally:
+                print(json.dumps({"command": command.rstrip("\r\n"), "sent": sent}), flush=True)
 
     def _read_receiver(self, ser):
         """Convert until the port fails or no sets arrive any more."""
         last_set = time.monotonic()
         other_data = False
         while self.running:
+            self._send_commands(ser)
             data = ser.read(ser.in_waiting or 1)
             if data and self._receive(data):
                 last_set, other_data = time.monotonic(), False
@@ -535,12 +555,15 @@ class MCODEConverter:
                 self._drop_client(client)
 
 
-def exit_with_parent():
-    """End when gpsd Manager does, however that happens: its end of standard input then closes."""
+def follow_parent(commands: queue.SimpleQueue):
+    """Take commands for the receiver from gpsd Manager, one JSON string per line on standard input.
+
+    End when gpsd Manager does, however that happens: its end of standard input then closes.
+    """
     def wait():
         try:
-            while sys.stdin.buffer.read(1024):
-                pass
+            for line in sys.stdin.buffer:
+                commands.put(json.loads(line))
         finally:
             os._exit(0)
     threading.Thread(target=wait, daemon=True).start()
@@ -563,8 +586,6 @@ if __name__ == "__main__":
     parser.add_argument("--exit-with-parent", action="store_true", help="End when standard input closes")
 
     args = parser.parse_args()
-    if args.exit_with_parent:
-        exit_with_parent()
 
     manual_pos = None
     if args.manual_position:
@@ -575,4 +596,6 @@ if __name__ == "__main__":
             sys.exit(1)
 
     converter = MCODEConverter(args.port, args.baudrate, None, args.mode, manual_pos, args.parser)
+    if args.exit_with_parent:
+        follow_parent(converter.commands)
     sys.exit(converter.run())

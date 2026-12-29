@@ -29,8 +29,9 @@ import health
 from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
+from terminal import LINE_ENDS, SerialTerminal, check_command
 
-__version__ = "1.0.2"  # shown in the title bar: raise it with every release
+__version__ = "1.1.0"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -688,6 +689,7 @@ class MCODEConverterManager:
         self.output_path = CONVERTER_DEVICE
         self.output_mode = "tcp"
         self._lock = threading.RLock()  # held while starting and stopping
+        self._command_lock = threading.Lock()
         self._closing = threading.Event()
         self._supervisor: threading.Thread | None = None
         self._gpsd_check_at: float | None = None
@@ -768,6 +770,8 @@ class MCODEConverterManager:
         if stable != self.serial_port:  # from older settings, or saved while it was unplugged
             self.serial_port = stable
             self._save_config()
+        if mode == "serial":
+            serial_terminal.close("Disconnected, as the converter uses the port now")
         cmd = [sys.executable, str(Path(__file__).parent / "mcode_converter.py"), "--exit-with-parent"]
         if mode == "manual":
             cmd += ["--port", "MANUAL", "--manual-position", json.dumps(manager.manual_position)]
@@ -806,6 +810,12 @@ class MCODEConverterManager:
                 continue
             if "line" in state:
                 self._keep_raw_line(state["received"], state["line"])
+                serial_terminal.add("received", state["line"], state["received"])
+            elif "command" in state:
+                if state["sent"]:
+                    serial_terminal.add("sent", state["command"])
+                else:
+                    serial_terminal.add("info", f"Not sent, the receiver is not connected: {state['command']}")
             elif process is not self.process:
                 continue
             elif "data" in state:
@@ -821,6 +831,23 @@ class MCODEConverterManager:
         self.raw_lines.append((now, received, line))
         while now - self.raw_lines[0][0] > self.RAW_KEEP_S or len(self.raw_lines) > self.RAW_MAX_LINES:
             self.raw_lines.popleft()
+
+    def reads_receiver(self) -> bool:
+        """Whether the serial port belongs to the converter, also while it starts again."""
+        return self.wanted_mode() == "serial"
+
+    def send_command(self, text: str) -> tuple[bool, str]:
+        """Pass text on to the receiver. The converter reports whether it was sent."""
+        process = self.process
+        if self.process_mode != "serial" or not self.is_running():
+            return False, "The converter is not running at the moment"
+        try:
+            with self._command_lock:
+                process.stdin.write(json.dumps(text) + "\n")
+                process.stdin.flush()
+        except (OSError, ValueError) as e:
+            return False, f"Not sent: {e}"
+        return True, "Passed to the converter"
 
     def raw_data(self) -> str:
         """The receiver's lines of the last minutes, each after the computer's time of its arrival."""
@@ -1333,6 +1360,7 @@ class GpsdStream:
 # ---------------------------------------------------------------------------
 
 manager = GpsdManager()
+serial_terminal = SerialTerminal()
 converter_manager = MCODEConverterManager()
 gps_stream = GpsdStream()
 position_average = PositionAverage()
@@ -1376,15 +1404,54 @@ def run_startup_checks() -> dict:
 _detecting = threading.Lock()
 
 
+def ports_in_use() -> dict[str, str]:
+    """The real paths of the serial ports in use, and by what."""
+    in_use = {os.path.realpath(d): "gpsd" for d in [*manager.get_configured_devices(), *list(gps_stream.devices)]
+              if d.startswith("/")}
+    if converter_manager.process_mode == "serial" and converter_manager.is_running():
+        in_use[os.path.realpath(converter_manager.serial_port)] = "the converter"
+    if serial_terminal.is_open():
+        in_use[os.path.realpath(serial_terminal.port)] = "the terminal"
+    return in_use
+
+
+def connect_terminal(port, baudrate) -> tuple[bool, str]:
+    """Open a port for the terminal, if nothing else reads it."""
+    if isinstance(baudrate, bool) or not isinstance(baudrate, int) or not 300 <= baudrate <= 4_000_000:
+        return False, "Invalid baud rate"
+    if not _detecting.acquire(blocking=False):
+        return False, "Still searching for receivers, try again in a moment"
+    try:
+        with converter_manager._lock:  # it must not start meanwhile
+            if converter_manager.reads_receiver():
+                return False, "The custom GPS is enabled: the terminal uses its connection"
+            serial_terminal.close()
+            known = {os.path.realpath(d["path"]) for d in manager.discover_devices()}
+            if not isinstance(port, str) or os.path.realpath(port) not in known:
+                return False, "Choose a serial port first"
+            user = ports_in_use().get(os.path.realpath(port))
+            if user:
+                return False, f"{port} is in use by {user}"
+            return serial_terminal.open(port, baudrate)
+    finally:
+        _detecting.release()
+
+
+def send_to_terminal(text, line_end) -> tuple[bool, str]:
+    problem = check_command(text, line_end)
+    if problem:
+        return False, problem
+    if converter_manager.reads_receiver():
+        return converter_manager.send_command(text + LINE_ENDS[line_end])
+    return serial_terminal.write(text, line_end)
+
+
 def find_receivers(ask: str | None = None) -> dict:
     """Listen on all free serial ports, or ask the one at `ask` for MCODE."""
     if not _detecting.acquire(blocking=False):
         return {"success": False, "message": "Already searching", "receivers": [], "suggested": None}
     try:
-        in_use = {os.path.realpath(d): "gpsd" for d in [*manager.get_configured_devices(), *list(gps_stream.devices)]
-                  if d.startswith("/")}
-        if converter_manager.process_mode == "serial" and converter_manager.is_running():
-            in_use[os.path.realpath(converter_manager.serial_port)] = "the converter"
+        in_use = ports_in_use()
         ports = {}
         for device in manager.discover_devices():
             path = device["path"]
@@ -1458,6 +1525,7 @@ async def lifespan(app: FastAPI):
     average_task.cancel()
     await gps_stream.stop()
     await asyncio.to_thread(converter_manager.shutdown)
+    await asyncio.to_thread(serial_terminal.close)
 
 
 app = FastAPI(title="GPSD Manager", version=__version__, lifespan=lifespan)
@@ -1667,6 +1735,53 @@ def api_converter_raw():
     name = f"receiver-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.txt"
     return PlainTextResponse(converter_manager.raw_data(),
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def _is_json(request: Request) -> bool:
+    """Another website can make a browser send anything here but this type."""
+    return request.headers.get("content-type", "").split(";")[0].strip().lower() == "application/json"
+
+
+@app.get("/api/terminal")
+def api_terminal(after: int = 0):
+    """What was sent to and received from the receiver after this id, and how it is connected."""
+    if converter_manager.reads_receiver():
+        state = converter_manager.get_status()["state"]
+        connection = {"via": "converter", "port": converter_manager.serial_port,
+                      "baudrate": converter_manager.baudrate, "ready": state in ("receiving", "unrecognised", "starting")}
+    elif serial_terminal.is_open():
+        connection = {"via": "port", "port": serial_terminal.port, "baudrate": serial_terminal.baudrate, "ready": True}
+    else:
+        connection = {"via": None, "port": None, "baudrate": None, "ready": False}
+    entries, last = serial_terminal.entries(after)
+    return {**connection, "entries": entries, "last": last}
+
+
+@app.post("/api/terminal/connect")
+async def api_terminal_connect(request: Request):
+    """Open a serial port for the terminal, while the converter does not use it."""
+    if not _is_json(request):
+        return {"success": False, "message": "Send this as application/json"}
+    body = await request.json()
+    ok, msg = await asyncio.to_thread(connect_terminal, body.get("port"), body.get("baudrate", 9600))
+    return {"success": ok, "message": msg}
+
+
+@app.post("/api/terminal/disconnect")
+def api_terminal_disconnect():
+    """Close the port that the terminal has opened."""
+    serial_terminal.close()
+    return {"success": True, "message": "Disconnected"}
+
+
+@app.post("/api/terminal/send")
+async def api_terminal_send(request: Request):
+    """Send one line to the receiver."""
+    if not _is_json(request):
+        return {"success": False, "message": "Send this as application/json"}
+    body = await request.json()
+    ok, msg = await asyncio.to_thread(send_to_terminal, body.get("text"), body.get("line_end", "crlf"))
+    return {"success": ok, "message": msg}
 
 
 @app.post("/api/converter/start")

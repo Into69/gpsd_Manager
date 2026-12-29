@@ -465,3 +465,33 @@ select {
 select:hover { border-color: var(--accent); }
 select:focus { outline: none; border-color: var(--blue); }
 select option { background: var(--surface); color: var(--text); }
+
+/* Terminal */
+#terminal { margin-top: 1rem; }
+#terminal summary { cursor: pointer; font-weight: 600; font-size: 0.875rem; }
+.terminal-bar { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.75rem 0; }
+#terminal-output {
+    height: 18rem;
+    overflow: auto;
+    resize: vertical;
+    padding: 0.75rem;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: 'Cascadia Code', 'Fira Code', monospace;
+    font-size: 0.8125rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+#terminal-input {
+    flex: 1;
+    min-width: 12rem;
+    padding: 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface2);
+    color: var(--text);
+    font-family: 'Cascadia Code', 'Fira Code', monospace;
+}
+.terminal-sent { color: var(--blue); }
+.terminal-info { color: var(--text-dim); }

@@ -1052,6 +1052,137 @@ async function addConverterToGpsd() {
 }
 
 // ---------------------------------------------------------------------------
+// Terminal
+// ---------------------------------------------------------------------------
+const TERMINAL_MAX = 1000;
+// What receivers send every second by themselves: MCODE, GPS Print and NMEA
+const POSITION_MESSAGE = /\$MCODE(SETTINGS)?\d+\/\d+,|\[GPS TIME\]|ZED Alt:|^\$G[A-Z]{4},/;
+let terminalEntries = [];
+let terminalLast = 0;
+let terminalVia = null;
+let terminalPolling = false;
+let terminalPollAgain = false;
+const terminalHistory = [];
+let terminalHistoryAt = 0;
+
+async function pollTerminal() {
+    if (!document.getElementById('terminal').open) return;
+    if (terminalPolling) {
+        terminalPollAgain = true;
+        return;
+    }
+    terminalPolling = true;
+    try {
+        const data = await api('GET', 'terminal?after=' + terminalLast);
+        if (data.last < terminalLast) terminalEntries = [];  // gpsd Manager was restarted
+        terminalLast = data.last;
+        renderTerminalState(data);
+        if (data.entries.length) {
+            terminalEntries = terminalEntries.concat(data.entries).slice(-TERMINAL_MAX);
+            renderTerminal();
+        }
+    } catch (e) {
+        renderTerminalState({ via: null, ready: false, offline: true });
+    } finally {
+        terminalPolling = false;
+    }
+    if (terminalPollAgain) {
+        terminalPollAgain = false;
+        pollTerminal();
+    }
+}
+
+function renderTerminalState(data) {
+    terminalVia = data.via;
+    const state = document.getElementById('terminal-state');
+    state.className = 'badge ' + (data.ready ? 'badge-green' : data.via ? 'badge-yellow' : 'badge-gray');
+    state.textContent = data.ready ? 'Connected' : data.via ? 'Receiver not connected' : 'Not connected';
+    let hint = 'Connect opens the serial port chosen above, at its baud rate.';
+    if (data.offline) {
+        hint = 'gpsd Manager does not answer.';
+    } else if (data.via === 'converter') {
+        hint = `${data.port}, through the converter. If the position messages stop for 10 seconds, it switches them on again. To prevent that, click Disable first.`;
+    } else if (data.via === 'port') {
+        hint = `${data.port}, ${data.baudrate} baud`;
+    }
+    setText('terminal-hint', hint);
+    const btn = document.getElementById('terminal-connect-btn');
+    btn.style.display = data.via === 'converter' ? 'none' : '';
+    btn.textContent = data.via === 'port' ? 'Disconnect' : 'Connect';
+    document.getElementById('terminal-send-btn').disabled = !data.ready;
+}
+
+function renderTerminal() {
+    const el = document.getElementById('terminal-output');
+    const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+    const hide = document.getElementById('terminal-hide').checked;
+    const shown = terminalEntries.filter(e => !(hide && e.kind === 'received' && POSITION_MESSAGE.test(e.text)));
+    el.replaceChildren(...shown.map(e => {
+        const line = document.createElement('div');
+        line.className = 'terminal-' + e.kind;
+        const time = new Date(e.time * 1000).toLocaleTimeString([], { hour12: false });
+        line.textContent = `${time} ${{ sent: '>', received: ' ', info: '#' }[e.kind]} ${e.text}`;
+        return line;
+    }));
+    const hidden = terminalEntries.length - shown.length;
+    setText('terminal-hidden', hidden ? `(${hidden} hidden)` : '');
+    if (atEnd) el.scrollTop = el.scrollHeight;
+}
+
+function clearTerminal() {
+    terminalEntries = [];
+    renderTerminal();
+}
+
+async function toggleTerminalPort() {
+    const btn = document.getElementById('terminal-connect-btn');
+    btn.disabled = true;
+    try {
+        const data = terminalVia === 'port' ? await api('POST', 'terminal/disconnect')
+            : await api('POST', 'terminal/connect', {
+                port: document.getElementById('mcode-port').value,
+                baudrate: parseInt(document.getElementById('mcode-baudrate').value),
+            });
+        if (!data.success) toast(data.message, 'error');
+    } catch (e) {
+        toast('gpsd Manager does not answer', 'error');
+    } finally {
+        btn.disabled = false;
+    }
+    pollTerminal();
+}
+
+async function sendTerminal(event) {
+    event.preventDefault();
+    if (document.getElementById('terminal-send-btn').disabled) return;
+    const input = document.getElementById('terminal-input');
+    const text = input.value;
+    try {
+        const data = await api('POST', 'terminal/send',
+            { text, line_end: document.getElementById('terminal-line-end').value });
+        if (!data.success) {
+            toast(data.message, 'error');
+            return;
+        }
+    } catch (e) {
+        toast('Not sent, gpsd Manager does not answer', 'error');
+        return;
+    }
+    if (text && terminalHistory[terminalHistory.length - 1] !== text) terminalHistory.push(text);
+    terminalHistoryAt = terminalHistory.length;
+    if (input.value === text) input.value = '';
+    pollTerminal();
+}
+
+function terminalKey(event) {
+    const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    terminalHistoryAt = Math.max(0, Math.min(terminalHistory.length, terminalHistoryAt + step));
+    event.target.value = terminalHistory[terminalHistoryAt] || '';
+}
+
+// ---------------------------------------------------------------------------
 // Manual GPS Position
 // ---------------------------------------------------------------------------
 async function setManualPosition() {
@@ -1183,6 +1314,7 @@ async function init() {
     refreshAverage();
     refreshMCodeStatus();
     connectGpsWs();
+    document.getElementById('terminal-input').addEventListener('keydown', terminalKey);
 
     // Add event listener for parser type changes
     const parserSelect = document.getElementById('mcode-parser-type');
@@ -1196,4 +1328,5 @@ setInterval(refreshHealth, 5000);
 setInterval(refreshStatus, 15000);
 setInterval(refreshMCodeStatus, 15000);
 setInterval(tickStaleness, 1000);
+setInterval(pollTerminal, 1000);
 setInterval(() => { if (average && average.running) refreshAverage(); }, 2000);

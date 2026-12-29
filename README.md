@@ -12,6 +12,7 @@ A web-based management interface for a local [gpsd](https://gpsd.io/) instance, 
 - **Options** - Toggle gpsd flags (`-n`, `-N`, `-G`, `-b`) with support for combined flags (e.g. `-Gn`)
 - **Config Persistence** - Save options and devices to `/etc/default/gpsd`
 - **MCODE to NMEA Converter** - Support for proprietary GPS receivers that output MCODE format; automatically converts to NMEA for gpsd consumption
+- **Terminal** - Send commands to a custom receiver and see what it answers
 - **Log Viewer** - View recent gpsd logs from journald
 - **Startup Checks** - Verifies gpsd is installed and checks permissions on launch
 
@@ -119,6 +120,15 @@ GPS time is ahead of UTC by 18 leap seconds, unchanged since 2017. If another is
 
 *Download Raw Data* (`/api/converter/raw`) gives what the receiver sent during the last 10 minutes, each line with the computer's time of arrival. A recording while driving, and one without sky view, can settle the unconfirmed fields below. It contains your position.
 
+### Terminal
+
+*Terminal*, at the bottom of *Custom GPS Receiver*, sends commands to the receiver and shows what it sends back. The arrow keys up and down bring back earlier commands.
+
+- **While the custom GPS is enabled**, commands go through the converter and the position keeps coming. If the position messages stop for 10 seconds, the converter opens the port again and switches them on.
+- **While it is disabled**, **Connect** opens the chosen port and sends nothing by itself. The port is closed by **Disconnect**, by **Enable**, or 5 minutes after the last page was closed. A port that gpsd uses is refused.
+
+Commands are sent exactly as typed, and some may change the receiver's settings for good. The page has no login: whoever can open it can send them too.
+
 ### MCODE Format
 
 One message, cut into parts after 63 characters, even in the middle of a number. The parts are joined with nothing in between, then split at the commas. Counted from 0:
@@ -154,6 +164,7 @@ mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
 gps_time.py          - UTC from the GPS time of week
 average.py           - Average position
 detect.py            - Recognises receivers
+terminal.py          - The terminal for the serial port
 health.py            - The health summary
 storage.py           - Where settings and data are kept
 deploy/              - systemd service, sudo rule, chrony settings and install scripts

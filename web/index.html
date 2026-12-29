@@ -382,6 +382,29 @@
                 <button class="btn" onclick="refreshMCodeStatus()">Refresh Status</button>
                 <a class="btn" href="/api/converter/raw" title="Everything the receiver sent during the last 10 minutes. Contains your position.">Download Raw Data</a>
             </div>
+            <details id="terminal" ontoggle="pollTerminal()">
+                <summary>Terminal</summary>
+                <div class="terminal-bar">
+                    <span id="terminal-state" class="badge badge-gray">--</span>
+                    <span id="terminal-hint" class="device-desc" style="flex:1;"></span>
+                    <button class="btn" id="terminal-connect-btn" onclick="toggleTerminalPort()">Connect</button>
+                </div>
+                <pre id="terminal-output" aria-label="Sent and received"></pre>
+                <form class="terminal-bar" onsubmit="sendTerminal(event)">
+                    <input type="text" id="terminal-input" maxlength="1000" autocomplete="off" autocapitalize="off"
+                           autocorrect="off" spellcheck="false" placeholder="Command" aria-label="Command">
+                    <select id="terminal-line-end" title="Sent after each command" aria-label="Line end">
+                        <option value="crlf">CR+LF</option>
+                        <option value="cr">CR</option>
+                        <option value="lf">LF</option>
+                        <option value="none">No line end</option>
+                    </select>
+                    <button class="btn btn-blue" id="terminal-send-btn" type="submit">Send</button>
+                    <button class="btn" type="button" onclick="clearTerminal()">Clear</button>
+                </form>
+                <label class="device-desc"><input type="checkbox" id="terminal-hide" checked onchange="renderTerminal()">
+                    Hide position messages <span id="terminal-hidden"></span></label>
+            </details>
         </div>
 
         <!-- Satellites table -->
