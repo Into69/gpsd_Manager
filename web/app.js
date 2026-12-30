@@ -490,7 +490,6 @@ function renderGpsTime(t) {
     const note = t.source === 'computer clock' && t.utc ? ' (computer clock, not GPS)' : '';
     show('gps-time', plainTime(t.utc) + note);
     show('gps-time-local', plainTime(t.local));
-    show('gps-network-time', t.network_synced === true ? 'synchronised' : t.network_synced === false ? 'not synchronised' : 'unknown');
     show('gps-week-source', { network: 'network time', receiver: 'the receiver', 'last known': 'last known time (may be off by whole weeks)' }[t.week_source] || '--');
 }
 
@@ -509,6 +508,14 @@ function fmtDifference(seconds) {
     const s = Math.abs(seconds);
     const [value, unit] = s < 120 ? [s, 's'] : s < 7200 ? [s / 60, 'min'] : s < 172800 ? [s / 3600, 'h'] : [s / 86400, 'days'];
     return `${value.toFixed(1)} ${unit} ${seconds > 0 ? 'behind' : 'ahead'}`;
+}
+
+function clockKeeper(d) {
+    if (d.follows) return d.follows === 'network' ? 'the system, from the network' : 'the system, from the GPS (chrony)';
+    if (d.automatic === 'off') return 'nothing';
+    const usable = { ntp: known(d.ntp.unix) && !d.ntp.error, gps: Boolean(d.gps.trusted) };
+    const source = d.automatic === 'ntp or gps' ? (usable.ntp ? 'ntp' : 'gps') : d.automatic;
+    return `gpsd Manager, from ${source.toUpperCase()}${usable[source] ? '' : ' (not available right now)'}`;
 }
 
 function renderClock() {
@@ -536,6 +543,7 @@ function renderClock() {
     }
     show('clock-summary', best ? `${best[2] ? 'correct' : fmtDifference(best[1])} (by ${best[0].toUpperCase()})` : 'cannot be compared');
 
+    show('clock-keeper', clockKeeper(d));
     const free = d.can_set && !d.follows;
     $('clock-set-btn').disabled = !free;
     $('clock-set-ntp').disabled = !free;

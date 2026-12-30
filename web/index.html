@@ -314,9 +314,9 @@
                 <label class="field"><span>NTP server</span><input type="text" id="clock-server" maxlength="253" spellcheck="false" autocapitalize="off" data-change="saveClock"></label>
             </div>
             <div class="card">
-                <h2>GPS time</h2>
+                <h2>Details</h2>
                 <dl class="rows">
-                    {{ row('UTC', 'gps-time') }}{{ row('Local, on that computer', 'gps-time-local') }}{{ row('Network time service', 'gps-network-time') }}
+                    {{ row('System clock kept right by', 'clock-keeper') }}{{ row('GPS time, UTC', 'gps-time') }}{{ row('GPS time, local on that computer', 'gps-time-local') }}
                     {{ row('GPS week from', 'gps-week-source', 'From network time if there is any, otherwise from the GPS Print messages of the receiver. Without those it follows from the last known time, which must be less than about 6 days old.') }}
                 </dl>
             </div>
