@@ -4,6 +4,7 @@ A web-based management interface for a local [gpsd](https://gpsd.io/) instance, 
 
 ## Features
 
+- **Web Interface** - Six pages (Overview, Satellites, Receiver, Fixed position, Time, gpsd), also for phones, in light and dark. It loads nothing from the internet
 - **Health** - One sentence on whether everything works and what to do if not, also at `/api/health`
 - **Clocks** - Compares the system clock with an NTP server and the GPS, and sets it from either
 - **Service Control** - Start, stop, and restart gpsd via systemctl
@@ -55,9 +56,9 @@ Run it as your normal user, with the packages of `requirements.txt` installed (i
 
 ### Clocks
 
-The card *Clocks* shows the system clock, the time of an NTP server and the GPS time, all in UTC. The server (`pool.ntp.org`, can be changed) is asked every 15 minutes, or every 2 minutes while it does not answer.
+The page *Time* shows the system clock, the time of an NTP server and the GPS time, all in UTC. The server (`pool.ntp.org`, can be changed) is asked every 15 minutes, or every 2 minutes while it does not answer.
 
-On Linux, after `deploy/install.sh`, the system clock can be set from either, once with the buttons or automatically. Automatic setting acts when the clock is off by more than 0.5 s; *NTP, or GPS without a network* suits a computer that is not always connected. GPS time is good to a few tenths of a second, and is not used while its date is uncertain. A battery clock is set as well.
+On Linux, after `deploy/install.sh`, the system clock can be set from either, once with *Set system clock* or automatically. Automatic setting acts when the clock is off by more than 0.5 s; *NTP, or GPS without a network* suits a computer that is not always connected. GPS time is good to a few tenths of a second, and is not used while its date is uncertain. A battery clock is set as well.
 
 If the system already keeps its clock from the network (systemd-timesyncd, chrony) or through chrony from the GPS, gpsd Manager leaves it alone. Its own setting makes chrony unnecessary for most uses.
 
@@ -85,8 +86,8 @@ For GPS receivers that output proprietary MCODE format (not standard NMEA):
 
 ### Usage
 1. Connect the receiver to a USB port
-2. In *Custom GPS Receiver* click **Find Receivers** and **Choose**, or choose the serial port, baud rate and data format yourself. Then click **Enable**. Finding only listens; an MCODE receiver that is still switched off sends nothing until you click **Ask for MCODE** beside it
-3. On Linux gpsd is set up to read from the converter, and the data appears under *GPSD Information*. gpsd itself does not run on Windows; the converter does.
+2. On the page *Receiver* click **Find receivers** and **Choose**, or choose the serial port, baud rate and data format yourself. Then click **Enable**. Finding only listens; an MCODE receiver that is still switched off sends nothing until you click **Ask for MCODE** beside it
+3. On Linux gpsd is set up to read from the converter, and the data appears on the page *Overview*. gpsd itself does not run on Windows; the converter does.
 
 Or with the API:
 ```bash
@@ -108,7 +109,7 @@ Settings are in `~/.config/gpsd-manager/` (Windows: `%APPDATA%\gpsd-manager\`).
 
 ### Average position
 
-For a fixed installation, *Average Receiver Position* under *Manual GPS Position* averages the position over 2 minutes to 12 hours. *Fill In Average* then puts it in the form, and *Set Position* uses it. The spread shown says how much the positions varied, not how far the average is from the truth: errors of a few metres can last for hours.
+For a fixed installation, *Average the receiver* on the page *Fixed position* averages the position over 2 minutes to 12 hours. *Fill in average* then puts it in the form, and *Use this position* applies it. The spread shown says how much the positions varied, not how far the average is from the truth: errors of a few metres can last for hours.
 
 ### Date and time
 
@@ -130,11 +131,11 @@ GPS time is ahead of UTC by 18 leap seconds, unchanged since 2017. If another is
 
 ### Raw data
 
-*Download Raw Data* (`/api/converter/raw`) gives what the receiver sent during the last 10 minutes, each line with the computer's time of arrival. A recording while driving, and one without sky view, can settle the unconfirmed fields below. It contains your position.
+*Download raw data*, in the menu of the page *Receiver* (`/api/converter/raw`), gives what the receiver sent during the last 10 minutes, each line with the computer's time of arrival. A recording while driving, and one without sky view, can settle the unconfirmed fields below. It contains your position.
 
 ### Terminal
 
-*Terminal*, at the bottom of *Custom GPS Receiver*, sends commands to the receiver and shows what it sends back. The arrow keys up and down bring back earlier commands.
+The tab *Terminal* on the page *Receiver* sends commands to the receiver and shows what it sends back. The arrow keys up and down bring back earlier commands.
 
 - **While the custom GPS is enabled**, commands go through the converter and the position keeps coming. If the position messages stop for 10 seconds, the converter opens the port again and switches them on.
 - **While it is disabled**, **Connect** opens the chosen port and sends nothing by itself. The port is closed by **Disconnect**, by **Enable**, or 5 minutes after the last page was closed. A port that gpsd uses is refused.
@@ -192,6 +193,6 @@ system_clock.py      - Compares and sets the system clock
 storage.py           - Where settings and data are kept
 deploy/              - systemd service, sudo rule, chrony settings and install scripts
 tests/               - Tests: pip install pytest, then run pytest
-web/index.html       - Web interface (single-page, self-contained)
+web/                 - Web interface, without a build step or other libraries
 requirements.txt     - Python dependencies
 ```

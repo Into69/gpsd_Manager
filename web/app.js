@@ -1,6 +1,11 @@
+'use strict';
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const known = value => value !== null && value !== undefined;
+
 async function api(method, path, body) {
     const opts = { method, headers: { 'Content-Type': 'application/json' } };
     if (body) opts.body = JSON.stringify(body);
@@ -8,151 +13,228 @@ async function api(method, path, body) {
     return res.json();
 }
 
-function toast(msg, type = 'success') {
+// Send something and tell the user how it went. Returns the answer, or null without one.
+async function send(path, body, okAction) {
+    try {
+        const data = await api('POST', path, body);
+        toast(data.message, data.success, data.success ? okAction : undefined);
+        return data;
+    } catch (e) {
+        toast('gpsd Manager does not answer', false);
+        return null;
+    }
+}
+
+function toast(message, ok = true, action) {
     const el = document.createElement('div');
-    el.className = 'toast toast-' + type;
-    el.textContent = msg;
-    document.body.appendChild(el);
-    setTimeout(() => el.remove(), 3500);
-}
-
-function fmt(val, unit, decimals = 6) {
-    if (val === null || val === undefined) return '--';
-    return Number(val).toFixed(decimals) + (unit ? ' ' + unit : '');
-}
-
-function fmtSpeed(mps) {
-    if (mps === null || mps === undefined) return '--';
-    const kmh = mps * 3.6;
-    const kt = mps * 1.94384;
-    return `${mps.toFixed(2)} m/s (${kmh.toFixed(1)} km/h, ${kt.toFixed(1)} kt)`;
-}
-
-function fmtDopPair(a, b) {
-    if ((a === null || a === undefined) && (b === null || b === undefined)) return '--';
-    return `${fmt(a, '', 1)} / ${fmt(b, '', 1)}`;
+    el.className = 'toast' + (ok ? '' : ' error');
+    el.append(Object.assign(document.createElement('span'), { textContent: message }));
+    if (action) {
+        const btn = Object.assign(document.createElement('button'), { className: 'btn btn-small', textContent: action.label });
+        btn.onclick = () => { el.remove(); action.run(); };
+        el.append(btn);
+    }
+    const box = $('toasts');
+    box.append(el);
+    if (box.showPopover) {  // again, so that it lies above a dialog opened meanwhile
+        if (box.matches(':popover-open')) box.hidePopover();
+        box.showPopover();
+    }
+    setTimeout(() => el.remove(), action || !ok ? 8000 : 4000);
 }
 
 function escapeHtml(text) {
     return String(text).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 }
 
-function setText(id, val) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = val;
+// A value can be shown in several places
+function show(name, text) {
+    document.querySelectorAll(`[data-v="${name}"]`).forEach(el => { el.textContent = text; });
 }
 
-function snrColor(ss) {
-    if (ss === null || ss === undefined || ss <= 0) return 'var(--snr-none)';
-    if (ss >= 40) return 'var(--snr-good)';
-    if (ss >= 35) return 'var(--snr-ok)';
-    if (ss >= 30) return 'var(--snr-mid)';
-    if (ss >= 25) return 'var(--snr-warn)';
-    if (ss >= 20) return 'var(--snr-low)';
-    return 'var(--snr-bad)';
+function showBadge(name, color, text, title = '') {
+    document.querySelectorAll(`[data-v="${name}"]`).forEach(el => {
+        el.innerHTML = `<span class="badge ${color}" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
+    });
 }
 
-// Serial data buffer (max 1000 lines)
-const serialDataBuffer = [];
-const MAX_SERIAL_LINES = 1000;
-
-function addSerialData(data) {
-    if (!data) return;
-    const lines = data.split('\n').filter(l => l.trim());
-    serialDataBuffer.push(...lines);
-    if (serialDataBuffer.length > MAX_SERIAL_LINES) {
-        serialDataBuffer.splice(0, serialDataBuffer.length - MAX_SERIAL_LINES);
-    }
-    updateSerialDisplay();
+function fmt(val, unit = '', decimals = 6) {
+    return known(val) ? Number(val).toFixed(decimals) + (unit ? ' ' + unit : '') : '--';
 }
 
-function updateSerialDisplay() {
-    const textarea = document.getElementById('mcode-serial-data');
-    if (textarea) {
-        textarea.value = serialDataBuffer.join('\n');
-        textarea.scrollTop = textarea.scrollHeight;
+async function busy(btn, work) {
+    if (btn) {
+        btn.classList.add('busy');
+        btn.disabled = true;
     }
-}
-
-// ---------------------------------------------------------------------------
-// Startup
-// ---------------------------------------------------------------------------
-async function checkStartup() {
-    const data = await api('GET', 'startup');
-    const banner = document.getElementById('startup-banner');
-    if (data.issues && data.issues.length > 0) {
-        banner.style.display = 'block';
-        banner.textContent = data.issues.join(' | ');
-        if (!data.installed) banner.classList.add('error');
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Service status
-// ---------------------------------------------------------------------------
-async function refreshStatus() {
-    const data = await api('GET', 'status');
-
-    document.getElementById('st-state').innerHTML = data.running
-        ? '<span class="badge badge-green">Running</span>'
-        : '<span class="badge badge-red">Stopped</span>';
-    setText('st-pid', data.pid || '--');
-    setText('st-version', data.version || '--');
-    setText('st-path', data.gpsd_path || '--');
-    setText('st-devices',
-        data.devices && data.devices.length ? data.devices.join(', ') : 'None');
-    document.getElementById('st-perms').innerHTML = data.has_permissions
-        ? '<span class="badge badge-green">OK</span>'
-        : '<span class="badge badge-yellow">Limited</span>';
-
-    document.getElementById('header-service').innerHTML = data.running
-        ? '<span class="badge badge-green">Running</span>'
-        : '<span class="badge badge-red">Stopped</span>';
-
-    const activeEl = document.getElementById('active-devices');
-    const activeSet = new Set(data.devices || []);
-    const allDevices = [...new Set([...configuredDevices, ...activeSet])].sort();
-    if (allDevices.length) {
-        activeEl.innerHTML = allDevices.map(d => {
-            const active = activeSet.has(d);
-            const badge = active
-                ? '<span class="badge badge-green">active</span>'
-                : '<span class="badge badge-red">inactive</span>';
-            return `<li class="device-item"><span class="device-path">${d}</span> ${badge}</li>`;
-        }).join('');
-    } else {
-        activeEl.innerHTML = '<li class="empty-state">No devices</li>';
-    }
-
-    const errCard = document.getElementById('errors-card');
-    const errList = document.getElementById('errors-list');
-    if (data.errors && data.errors.length) {
-        errCard.style.display = 'block';
-        errList.innerHTML = data.errors.map(e => `<li>${e}</li>`).join('');
-    } else {
-        errCard.style.display = 'none';
-    }
-
-    // Also update devices list
     try {
-        const devData = await api('POST', 'devices/rescan');
-        configuredDevices = devData.active || [];
-    } catch (e) {
-        // Silently ignore if rescan fails
+        return await work();
+    } finally {
+        if (btn) {
+            btn.classList.remove('busy');
+            btn.disabled = false;
+        }
     }
 }
 
-async function serviceAction(action) {
-    const data = await api('POST', action);
-    toast(data.message, data.success ? 'success' : 'error');
-    setTimeout(() => {
+function confirmDialog(title, text, ok, danger = false) {
+    const dialog = $('confirm');
+    $('confirm-title').textContent = title;
+    $('confirm-text').textContent = text;
+    $('confirm-ok').textContent = ok;
+    $('confirm-ok').classList.toggle('danger', danger);
+    dialog.returnValue = 'no';
+    dialog.showModal();
+    return new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'yes'), { once: true }));
+}
+
+function closeDialog(btn) {
+    btn.closest('dialog').close();
+}
+
+async function copyText(text) {
+    let ok = false;
+    try {
+        await navigator.clipboard.writeText(text);  // exists only over https and on localhost
+        ok = true;
+    } catch (e) {
+        const area = Object.assign(document.createElement('textarea'), { value: text });
+        document.body.append(area);
+        area.select();
+        ok = document.execCommand('copy');
+        area.remove();
+    }
+    toast(ok ? 'Copied' : 'The browser does not allow copying', ok);
+}
+
+function isOpen(page) {
+    return !$('page-' + page).hidden && !document.hidden;
+}
+
+// ---------------------------------------------------------------------------
+// Pages, tabs, menus, theme
+// ---------------------------------------------------------------------------
+const PAGES = ['overview', 'satellites', 'receiver', 'position', 'time', 'gpsd'];
+
+function openPage() {
+    const wanted = location.hash.slice(1);
+    const page = PAGES.includes(wanted) ? wanted : 'overview';
+    PAGES.forEach(p => { $('page-' + p).hidden = p !== page; });
+    document.querySelectorAll('.nav a').forEach(a => {
+        if (a.hash === '#' + page) a.setAttribute('aria-current', 'page');
+        else a.removeAttribute('aria-current');
+    });
+    closeMenus();
+    window.scrollTo(0, 0);
+    if (page === 'time' || page === 'overview') refreshClock();
+    if (page === 'receiver') {
+        refreshMCodeStatus();
+        pollTerminal();
+    }
+    if (page === 'position') refreshAverage();
+    if (page === 'gpsd') {
         refreshStatus();
-        if (action === 'restart') {
-            loadOptions();
-            configuredDevices = [];
-            scanDevices();
+        refreshLogs();
+    }
+}
+
+function openTab(tab, focus = false) {
+    tab.closest('[role="tablist"]').querySelectorAll('[role="tab"]').forEach(t => {
+        const selected = t === tab;
+        t.setAttribute('aria-selected', selected);
+        t.tabIndex = selected ? 0 : -1;
+        $(t.getAttribute('aria-controls')).hidden = !selected;
+    });
+    if (focus) tab.focus();
+    if (tab.id === 'tab-raw') $('mcode-raw').scrollTop = $('mcode-raw').scrollHeight;
+    if (tab.id === 'tab-terminal') {
+        renderTerminal(true);
+        pollTerminal();
+    }
+}
+
+function closeMenus(except) {
+    document.querySelectorAll('[data-menu][aria-expanded="true"]').forEach(btn => {
+        if (btn === except) return;
+        btn.setAttribute('aria-expanded', 'false');
+        btn.nextElementSibling.hidden = true;
+    });
+}
+
+function toggleMenu(btn) {
+    const list = btn.nextElementSibling;
+    const open = list.hidden;
+    closeMenus(btn);
+    list.hidden = !open;
+    btn.setAttribute('aria-expanded', open);
+    if (open && list.matches('[role="menu"]')) menuItems(list)[0]?.focus({ focusVisible: false });
+}
+
+function menuItems(list) {
+    return [...list.querySelectorAll('[role^="menuitem"]:not(:disabled)')];
+}
+
+function setTheme(_, theme) {
+    if (theme === 'auto') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    try {
+        localStorage.setItem('theme', theme);
+    } catch (e) { /* only for this visit then */ }
+    markTheme();
+}
+
+function markTheme() {
+    const theme = document.documentElement.dataset.theme || 'auto';
+    document.querySelectorAll('[data-do="setTheme"]').forEach(b => b.setAttribute('aria-checked', b.dataset.arg === theme));
+}
+
+// Buttons name what they do in data-do, fields in data-change
+const ACTIONS = {
+    setTheme, closeDialog, copyValue, enableSatReporting, restartReceiver, openFinder, findReceivers, askReceiver, useReceiver,
+    scanMCodePorts: () => scanMCodePorts(), refreshMCodeStatus: () => refreshMCodeStatus(), startMCodeConverter, stopMCodeConverter,
+    addConverterToGpsd, toggleTerminalPort, clearTerminal, clearManualPosition, fillCurrent, toggleAverage, useAverage,
+    checkNtp, setClock, serviceAction, refreshStatus: () => refreshStatus(), scanDevices: () => scanDevices(), applyDevices, clearDevices,
+    refreshLogs: () => refreshLogs(), copyLog: () => copyText($('log-output').textContent),
+    converterChanged: () => updateStartButton(), renderTerminal: () => renderTerminal(), saveClock, toggleOption,
+};
+
+function listen() {
+    document.addEventListener('click', event => {
+        const menuButton = event.target.closest('[data-menu]');
+        if (menuButton) {
+            toggleMenu(menuButton);
+            return;
         }
-    }, 1000);
+        if (!event.target.closest('.popover')) closeMenus();
+        const btn = event.target.closest('button[data-do]');
+        if (btn) ACTIONS[btn.dataset.do](btn, btn.dataset.arg);
+        const tab = event.target.closest('[role="tab"]');
+        if (tab) openTab(tab);
+    });
+    document.addEventListener('change', event => {
+        const name = event.target.dataset.change;
+        if (name) ACTIONS[name](event.target);
+    });
+    document.addEventListener('keydown', event => {
+        const open = document.querySelector('[data-menu][aria-expanded="true"]');
+        if (open && event.key === 'Escape') {
+            closeMenus();
+            open.focus();
+        } else if (open && open.nextElementSibling.matches('[role="menu"]') && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+            const items = menuItems(open.nextElementSibling);
+            const at = items.indexOf(document.activeElement);
+            const next = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[event.key];
+            items.at(next % items.length)?.focus();
+            event.preventDefault();
+        } else if (event.target.matches('[role="tab"]') && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+            const tabs = [...event.target.parentElement.children];
+            openTab(tabs.at((tabs.indexOf(event.target) + (event.key === 'ArrowRight' ? 1 : -1)) % tabs.length), true);
+        }
+    });
+    window.addEventListener('hashchange', openPage);
+    $('terminal-form').addEventListener('submit', sendTerminal);
+    $('terminal-input').addEventListener('keydown', terminalKey);
+    $('manual-form').addEventListener('submit', setManualPosition);
 }
 
 // ---------------------------------------------------------------------------
@@ -165,28 +247,252 @@ async function refreshHealth() {
     } catch (e) {
         data = { status: 'error', message: 'gpsd Manager does not answer. Check that it is running.' };
     }
-    const look = { ok: ['badge-green', 'OK'], warning: ['badge-yellow', 'Note'], error: ['badge-red', 'Problem'] };
-    const [cls, label] = look[data.status] || ['badge-gray', '--'];
-    const badge = document.getElementById('health-badge');
-    badge.className = 'badge ' + cls;
-    badge.textContent = label;
-    setText('health-message', data.message);
+    const looks = {
+        ok: ['green', '✓', 'Everything works', 'OK'],
+        warning: ['yellow', '!', 'Works, with a note', 'Note'],
+        error: ['red', '✕', 'Something is wrong', 'Problem'],
+    };
+    const [color, mark, title, short] = looks[data.status] || ['', '', 'Unknown', '--'];
+    $('health-chip').className = 'chip ' + color;
+    $('health-chip-text').textContent = short;
+    $('health-mark').className = 'health-mark ' + data.status;
+    $('health-mark').textContent = mark;
+    $('health-title').textContent = title;
+    show('health-message', data.status === 'ok' ? 'Receiver, position, time and gpsd are fine.' : data.message);
 
     const names = {
         converter_running: 'Converter', receiver_connected: 'Receiver', fix: 'Position',
-        time_trusted: 'Time', gpsd_running: 'gpsd', gpsd_receiving: 'gpsd has position',
+        time_trusted: 'Date', gpsd_running: 'gpsd', gpsd_receiving: 'gpsd has position',
     };
-    document.getElementById('health-checks').innerHTML = Object.entries(names)
-        .filter(([key]) => data[key] === true || data[key] === false)
-        .map(([key, name]) => `<span class="badge ${data[key] ? 'badge-green' : 'badge-red'}">${data[key] ? '✓' : '✗'} ${name}</span>`)
-        .join('');
+    const html = Object.entries(names).filter(([key]) => data[key] === true || data[key] === false)
+        .map(([key, name]) => `<span class="badge ${data[key] ? 'green' : 'red'}">${data[key] ? '✓' : '✕'} ${name}</span>`).join('');
+    document.querySelectorAll('[data-checks]').forEach(el => { el.innerHTML = html; });
 }
 
 // ---------------------------------------------------------------------------
-// Clocks
+// Live data
+// ---------------------------------------------------------------------------
+let gps = null;
+let lastFixLocal = null;  // performance.now() at the last fix: no clock involved
+let lastUpdateLocal = 0;
+let ws = null;
+let wsDelay = 1000;
+
+function connectGpsWs() {
+    setConnState('connecting');
+    ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/gps`);
+    ws.onopen = () => { wsDelay = 1000; };
+    ws.onmessage = event => handleGpsUpdate(JSON.parse(event.data));
+    ws.onclose = () => {
+        setConnState('disconnected', 'gpsd Manager does not answer');
+        setTimeout(connectGpsWs, wsDelay);
+        wsDelay = Math.min(wsDelay * 1.5, 10000);
+    };
+}
+
+function setConnState(state, detail = '') {
+    const [color, label] = {
+        connecting: ['', 'Connecting…'], connected: ['green', 'Live'], stale: ['yellow', 'No new data'], disconnected: ['red', 'Disconnected'],
+    }[state];
+    const pill = $('conn-pill');
+    pill.className = 'chip ' + color;
+    pill.lastElementChild.textContent = label;
+    pill.title = detail || label;
+}
+
+function handleGpsUpdate(data) {
+    gps = data;
+    lastUpdateLocal = performance.now();
+    if (known(data.fix_age_s)) lastFixLocal = performance.now() - data.fix_age_s * 1000;
+    renderGpsTime(data.gps_time || {});
+    $('gps-error').hidden = data.connected;
+    if (!data.connected) {
+        $('gps-error').textContent = data.error || 'gpsd does not answer';
+        setConnState('disconnected', data.error || 'gpsd does not answer');
+        showBadge('fix-badge', 'red', 'Not available');
+        renderSatellites([], {}, null);
+        return;
+    }
+    setConnState('connected');
+    renderGps(data);
+}
+
+function dms(value, positive, negative) {
+    const tenths = Math.round(Math.abs(value) * 36000);
+    const [d, m, s] = [Math.floor(tenths / 36000), Math.floor(tenths / 600) % 60, (tenths % 600) / 10];
+    return `${d}°${String(m).padStart(2, '0')}'${s.toFixed(1).padStart(4, '0')}"${value < 0 ? negative : positive}`;
+}
+
+function copyChoices() {
+    if (!gps || !known(gps.lat) || !known(gps.lon)) return [];
+    const choices = [['Decimal degrees', `${gps.lat.toFixed(7)}, ${gps.lon.toFixed(7)}`],
+        ['Degrees, minutes, seconds', `${dms(gps.lat, 'N', 'S')} ${dms(gps.lon, 'E', 'W')}`]];
+    if (gps.receiver?.mgrs) choices.push(['MGRS', gps.receiver.mgrs]);
+    return choices;
+}
+
+function renderCopyMenu() {
+    const menu = $('copy-menu');
+    if (!menu.hidden) return;  // not under the user's finger
+    menu.innerHTML = copyChoices().map(([name, text], i) =>
+        `<button role="menuitem" data-do="copyValue" data-arg="${i}">${name}<small>${escapeHtml(text)}</small></button>`).join('')
+        || '<button role="menuitem" disabled>No position yet</button>';
+}
+
+function copyValue(_, index) {
+    copyText(copyChoices()[index][1]);
+}
+
+function fmtPair(...values) {
+    return values.every(v => !known(v)) ? '--' : values.map(v => fmt(v, '', 1)).join(' / ');
+}
+
+function renderGps(data) {
+    const fixes = { 'No fix': 'red', '2D fix': 'yellow', '3D fix': 'green' };
+    showBadge('fix-badge', fixes[data.fix] || 'red', data.fix + (data.status ? ', ' + data.status : ''));
+    show('lat', fmt(data.lat, '', 7) + (known(data.lat) ? '°' : ''));
+    show('lon', fmt(data.lon, '', 7) + (known(data.lon) ? '°' : ''));
+    const mgrs = data.receiver?.mgrs;
+    $('mgrs-box').hidden = !mgrs;
+    show('mgrs', mgrs || '--');
+    renderCopyMenu();
+
+    const estimated = known(data.epx) && known(data.epy) ? Math.max(data.epx, data.epy) : null;
+    const stated = known(data.h_accuracy_m);
+    show('accuracy', stated || known(estimated) ? '± ' + fmt(stated ? data.h_accuracy_m : estimated, 'm', 1) : '--');
+    show('accuracy-sub', stated ? 'by the receiver' : known(estimated) ? 'estimated by gpsd' : 'not reported');
+    const level = data.alt_msl ?? null;
+    show('altitude', fmt(level ?? data.alt, 'm', 1));
+    show('altitude-sub', known(level) ? 'above sea level' : known(data.alt) ? 'above the ellipsoid' : 'not reported');
+    show('speed', known(data.speed) ? fmt(data.speed * 3.6, 'km/h', 1) : '--');
+    show('speed-sub', known(data.speed) ? `${data.speed.toFixed(1)} m/s, ${(data.speed * 1.94384).toFixed(1)} kt` : 'not reported');
+    const compass = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    show('heading', known(data.track) ? `${data.track.toFixed(0)}° ${compass[Math.round(data.track / 45) % 8]}` : '--');
+    show('heading-sub', known(data.track) ? 'true' : 'only while moving');
+    show('sats', data.satellites_used ?? '--');
+    show('sats-sub', known(data.satellites_visible) && data.satellites_visible !== data.satellites_used ? `of ${data.satellites_visible} visible` : '');
+    show('hdop', fmt(data.hdop, '', 2));
+    show('hdop-sub', !known(data.hdop) ? 'not reported' : data.hdop < 1 ? 'excellent' : data.hdop < 2 ? 'good' : data.hdop < 5 ? 'moderate' : 'poor');
+
+    show('alt-msl', fmt(data.alt_msl, 'm', 1));
+    show('alt-hae', fmt(data.alt, 'm', 1));
+    show('geoid', fmt(data.geoid_sep, 'm', 2));
+    show('speed-full', known(data.speed) ? fmt(data.speed, 'm/s', 2) : '--');
+    show('track', fmt(data.track, '°', 1));
+    show('magtrack', fmt(data.magtrack, '°', 1));
+    show('magvar', fmt(data.magvar, '°', 2));
+    show('climb', fmt(data.climb, 'm/s', 2));
+    show('h-accuracy', fmt(data.h_accuracy_m, 'm', 1));
+    show('sats-both', `${data.satellites_used ?? '--'} / ${data.satellites_visible ?? '--'}`);
+    show('hvp-dop', fmtPair(data.hdop, data.vdop, data.pdop));
+    show('tg-dop', fmtPair(data.tdop, data.gdop));
+    show('snr', known(data.snr_avg) ? `${data.snr_min} / ${data.snr_avg} / ${data.snr_max} dB-Hz` : '--');
+    for (const [name, unit, decimals] of [['epx', 'm', 2], ['epy', 'm', 2], ['epv', 'm', 2], ['eps', 'm/s', 2], ['epd', '°', 2], ['epc', 'm/s', 2], ['ept', 's', 4]]) {
+        show(name, fmt(data[name], unit, decimals));
+    }
+    renderSatellites(data.satellites || [], data.constellations || {}, data.satellites_used);
+}
+
+function tick() {
+    const age = lastFixLocal === null ? null : Math.max(0, (performance.now() - lastFixLocal) / 1000);
+    document.querySelectorAll('[data-v="fix-age"]').forEach(el => {
+        el.textContent = age === null ? '' : age < 3 ? 'just now' : age < 60 ? `${Math.round(age)} s ago`
+            : age < 3600 ? `${Math.round(age / 60)} min ago` : `${Math.round(age / 3600)} h ago`;
+        el.className = 'fix-age' + (age > 30 ? ' very-stale' : age > 5 ? ' stale' : '');
+    });
+    const silent = (performance.now() - lastUpdateLocal) / 1000;
+    if (ws?.readyState === WebSocket.OPEN && gps?.connected && silent > 5) {
+        setConnState('stale', `Nothing new from gpsd for ${silent.toFixed(0)} s`);
+    }
+    if (clockData) renderClock();
+}
+
+// ---------------------------------------------------------------------------
+// Satellites
+// ---------------------------------------------------------------------------
+const SYSTEM_COLORS = { GPS: 'blue', GLONASS: 'red', Galileo: 'yellow', BeiDou: 'green', QZSS: 'purple' };
+
+function snrColor(ss) {
+    const level = !known(ss) || ss <= 0 ? 'none' : ss >= 40 ? 'good' : ss >= 35 ? 'ok' : ss >= 30 ? 'mid' : ss >= 25 ? 'warn' : ss >= 20 ? 'low' : 'bad';
+    return `var(--snr-${level})`;
+}
+
+function systemBadge(name) {
+    return `<span class="badge ${SYSTEM_COLORS[name] || ''}">${escapeHtml(name || '--')}</span>`;
+}
+
+function renderSatellites(sats, systems, used) {
+    $('sat-empty').hidden = sats.length > 0;
+    $('sat-content').hidden = sats.length === 0;
+    if (!sats.length) {
+        const some = known(used) && used > 0;
+        $('sat-empty-title').textContent = some ? `${used} satellites in use` : 'No satellites yet';
+        $('sat-empty-text').textContent = some
+            ? 'This receiver reports only how many satellites it uses, not which ones. That is normal for a custom receiver.'
+            : 'Satellites appear here when the receiver reports them. For a u-blox receiver that sends none, choose u-blox tools, Report satellites.';
+        return;
+    }
+    if (!isOpen('satellites')) return;
+    $('gps-constellations').innerHTML = Object.keys(systems).sort().map(name =>
+        `<tr><td>${systemBadge(name)}</td><td class="num">${Number(systems[name].used)}</td><td class="num">${Number(systems[name].visible)}</td></tr>`).join('');
+    const degrees = v => known(v) ? Number(v) + '°' : '--';
+    $('gps-satellites').innerHTML = sats.map(s => {
+        const strength = known(s.ss) && s.ss > 0
+            ? `<span class="snr"><span class="snr-track"><span class="snr-fill" style="width:${Math.max(4, Math.min(100, s.ss * 2))}%;background:${snrColor(s.ss)}"></span></span>${Number(s.ss)}</span>` : '--';
+        return `<tr><td class="num">${known(s.prn) ? Number(s.prn) : '--'}</td><td>${systemBadge(s.gnss)}</td><td class="num">${degrees(s.elev)}</td>
+            <td class="num">${degrees(s.az)}</td><td class="num">${strength}</td><td>${s.used ? '<span class="badge green">Yes</span>' : '<span class="badge">No</span>'}</td></tr>`;
+    }).join('');
+    renderSkyPlot(sats);
+}
+
+// Seen from below: the zenith in the middle, the horizon at the edge
+function renderSkyPlot(sats) {
+    const c = 100, outer = 88;
+    const radius = elev => (90 - elev) / 90 * outer;
+    let g = '';
+    for (const elev of [0, 30, 60]) {
+        g += `<circle class="ring" cx="${c}" cy="${c}" r="${radius(elev)}"/>`;
+        if (elev) g += `<text x="${c + 8}" y="${c - radius(elev) + 5}">${elev}°</text>`;
+    }
+    g += `<path class="axis" d="M${c - outer} ${c}H${c + outer}M${c} ${c - outer}V${c + outer}"/>`;
+    for (const [name, x, y] of [['N', c, 5], ['S', c, 195], ['E', 195, c], ['W', 5, c]]) g += `<text class="cardinal" x="${x}" y="${y}">${name}</text>`;
+    for (const s of sats) {
+        if (!known(s.elev) || !known(s.az)) continue;
+        const angle = s.az * Math.PI / 180;
+        const x = (c + radius(s.elev) * Math.sin(angle)).toFixed(1), y = (c - radius(s.elev) * Math.cos(angle)).toFixed(1);
+        g += `<g><title>${escapeHtml(`${s.gnss} ${s.prn}: ${s.elev}° high, ${known(s.ss) ? s.ss + ' dB-Hz' : 'no signal'}${s.used ? '' : ', not used'}`)}</title>
+            <circle class="${s.used ? '' : 'sat-unused'}" cx="${x}" cy="${y}" r="6" fill="${snrColor(s.ss)}"/><text class="sat-label" x="${x}" y="${y}">${Number(s.prn) || ''}</text></g>`;
+    }
+    $('sky-plot').innerHTML = g;
+}
+
+async function enableSatReporting() {
+    toast('Sending…');
+    await send('gps/enable-satellite-reporting');
+}
+
+async function restartReceiver(_, mode) {
+    if (mode === 'cold' && !await confirmDialog('Cold restart?', 'The receiver forgets all satellite data. It needs 30 seconds or more, with a clear view of the sky, to find its position again.', 'Restart', true)) return;
+    toast('Sending…');
+    await send('gps/restart-receiver', { mode });
+}
+
+// ---------------------------------------------------------------------------
+// Time
 // ---------------------------------------------------------------------------
 let clockData = null;
-let clockReceived = 0;  // performance.now(): this computer's own clock plays no part
+let clockReceived = 0;  // performance.now(): the clock of this device plays no part
+
+const isoTime = unix => new Date(unix * 1000).toISOString();
+const plainTime = iso => iso ? iso.replace('T', ' ').replace(/\.\d+/, '').replace('Z', '') : '--';
+
+function renderGpsTime(t) {
+    const note = t.source === 'computer clock' && t.utc ? ' (computer clock, not GPS)' : '';
+    show('gps-time', plainTime(t.utc) + note);
+    show('gps-time-local', plainTime(t.local));
+    show('gps-network-time', t.network_synced === true ? 'synchronised' : t.network_synced === false ? 'not synchronised' : 'unknown');
+    show('gps-week-source', { network: 'network time', receiver: 'the receiver', 'last known': 'last known time (may be off by whole weeks)' }[t.week_source] || '--');
+}
 
 async function refreshClock() {
     const asked = performance.now();
@@ -202,943 +508,374 @@ async function refreshClock() {
 function fmtDifference(seconds) {
     const s = Math.abs(seconds);
     const [value, unit] = s < 120 ? [s, 's'] : s < 7200 ? [s / 60, 'min'] : s < 172800 ? [s / 3600, 'h'] : [s / 86400, 'days'];
-    return s < 0.5 ? 'agrees with system' : `system ${value.toFixed(1)} ${unit} ${seconds > 0 ? 'behind' : 'ahead'}`;
+    return `${value.toFixed(1)} ${unit} ${seconds > 0 ? 'behind' : 'ahead'}`;
 }
 
 function renderClock() {
     const d = clockData;
-    const passed = (performance.now() - clockReceived) / 1000;
-    const show = unix => new Date((unix + passed) * 1000).toISOString().slice(0, 19).replace('T', ' ');
-    setText('clock-system', d ? show(d.system) : '--');
-    for (const name of ['ntp', 'gps']) {
-        const source = d ? d[name] : {};
-        const known = (source.unix ?? null) !== null;
-        setText('clock-' + name, known ? show(source.unix) : name === 'ntp' && source.error ? 'server does not answer' : '--');
-        const badge = document.getElementById(`clock-${name}-diff`);
-        badge.style.display = known ? '' : 'none';
-        if (known) {
-            badge.textContent = fmtDifference(source.minus_system_s);
-            badge.className = 'badge ' + (Math.abs(source.minus_system_s) < 0.5 ? 'badge-green' : 'badge-yellow');
-        }
-    }
     if (!d) {
-        setText('clock-note', 'gpsd Manager does not answer.');
+        show('clock-summary', '--');
+        $('clock-note').textContent = 'gpsd Manager does not answer.';
         return;
     }
+    const passed = (performance.now() - clockReceived) / 1000;
+    let best = null;
+    for (const name of ['system', 'ntp', 'gps']) {
+        const source = name === 'system' ? { unix: d.system } : d[name];
+        const iso = known(source.unix) ? isoTime(source.unix + passed) : null;
+        $('clock-' + name).textContent = iso ? iso.slice(11, 19) : '--';
+        $(`clock-${name}-date`).textContent = iso ? iso.slice(0, 10) : name === 'ntp' ? (source.error ? 'the server does not answer' : 'not asked yet') : 'no time from the receiver';
+        if (name === 'system') continue;
+        const badge = $(`clock-${name}-diff`);
+        badge.hidden = !iso;
+        if (!iso) continue;
+        const good = Math.abs(source.minus_system_s) < 0.5;
+        badge.textContent = good ? 'system agrees' : `system ${fmtDifference(source.minus_system_s)}`;
+        badge.className = 'badge ' + (good ? 'green' : 'yellow');
+        best ??= [name, source.minus_system_s, good];
+    }
+    show('clock-summary', best ? `${best[2] ? 'correct' : fmtDifference(best[1])} (by ${best[0].toUpperCase()})` : 'cannot be compared');
+
     const free = d.can_set && !d.follows;
-    document.getElementById('clock-set-ntp').disabled = !free;
-    document.getElementById('clock-set-gps').disabled = !free || !d.gps.trusted;
+    $('clock-set-btn').disabled = !free;
+    $('clock-set-ntp').disabled = !free;
+    $('clock-set-gps').disabled = !free || !d.gps.trusted;
     const notes = [];
     if (d.follows) notes.push(`The system already sets its clock from ${d.follows === 'network' ? 'the network' : 'the GPS'}.`);
     else if (!d.can_set) notes.push('To set the clock from here, run bash deploy/install.sh (Linux only).');
     if (d.gps.trusted === false) notes.push('The date from the GPS may be off by whole weeks.');
-    if (d.ntp.unix !== null && d.gps.unix !== null && Math.abs(d.ntp.unix - d.gps.unix) > 2) notes.push('NTP and GPS disagree.');
-    if (d.last_set) notes.push(`Last set from ${d.last_set.source.toUpperCase()} at ${new Date(d.last_set.unix * 1000).toISOString().slice(0, 19).replace('T', ' ')}, changed by ${d.last_set.change_s.toFixed(2)} s.`);
+    if (known(d.ntp.unix) && known(d.gps.unix) && Math.abs(d.ntp.unix - d.gps.unix) > 2) notes.push('NTP and GPS disagree.');
+    if (d.last_set) notes.push(`Last set from ${d.last_set.source.toUpperCase()} at ${plainTime(isoTime(d.last_set.unix))}, changed by ${d.last_set.change_s.toFixed(2)} s.`);
     if (d.error) notes.push(d.error);
-    setText('clock-note', notes.join(' '));
+    $('clock-note').textContent = notes.join(' ');
     for (const [id, value] of [['clock-automatic', d.automatic], ['clock-server', d.ntp.server]]) {
-        const el = document.getElementById(id);
-        if (document.activeElement !== el) el.value = value;
+        if (document.activeElement !== $(id)) $(id).value = value;
     }
 }
 
-async function clockAction(btn, action, body) {
-    btn.disabled = true;
-    try {
-        const data = await api('POST', 'clock/' + action, body);
-        toast(data.message, data.success ? 'success' : 'error');
-    } catch (e) {
-        toast('gpsd Manager does not answer', 'error');
-    } finally {
-        btn.disabled = false;
-    }
+async function checkNtp(btn) {
+    await busy(btn, () => send('clock/check'));
     refreshClock();
 }
 
-async function saveClock() {
-    const automatic = document.getElementById('clock-automatic'), server = document.getElementById('clock-server');
-    const body = { automatic: automatic.value, server: server.value.trim() };
-    automatic.blur();
-    try {
-        const data = await api('POST', 'clock/config', body);
-        toast(data.message, data.success ? 'success' : 'error');
-    } catch (e) {
-        toast('gpsd Manager does not answer', 'error');
-    }
+async function setClock(_, source) {
+    const name = source.toUpperCase();
+    const diff = clockData?.[source].minus_system_s;
+    const by = known(diff) ? `It is ${Math.abs(diff) < 0.5 ? 'already correct within half a second' : fmtDifference(diff) + ' now'}. ` : '';
+    if (!await confirmDialog(`Set the system clock from ${name}?`, by + 'Running programs and logs on that computer will see the time jump.', 'Set clock')) return;
+    await busy($('clock-set-btn'), () => send('clock/set', { source }));
+    refreshClock();
+}
+
+async function saveClock(field) {
+    const body = { automatic: $('clock-automatic').value, server: $('clock-server').value.trim() };
+    field.blur();
+    await send('clock/config', body);
     refreshClock();
 }
 
 // ---------------------------------------------------------------------------
-// Options
-// ---------------------------------------------------------------------------
-async function loadOptions() {
-    const data = await api('GET', 'options');
-    const container = document.getElementById('options-list');
-    container.innerHTML = '';
-    for (const [flag, info] of Object.entries(data.options)) {
-        const row = document.createElement('div');
-        row.className = 'option-row';
-        row.innerHTML = `
-            <div class="option-info">
-                <div class="option-flag">${flag}</div>
-                <div class="option-desc">${info.description}</div>
-            </div>
-            <label class="toggle">
-                <input type="checkbox" ${info.enabled ? 'checked' : ''}
-                       onchange="toggleOption('${flag}', this.checked)">
-                <span class="slider"></span>
-            </label>
-        `;
-        container.appendChild(row);
-    }
-}
-
-async function toggleOption(flag, enabled) {
-    const data = await api('POST', 'options', { flag, enabled });
-    toast(data.message, data.success ? 'success' : 'error');
-}
-
-async function saveOptions() {
-    const data = await api('POST', 'options/save');
-    toast(data.message, data.success ? 'success' : 'error');
-}
-
-// ---------------------------------------------------------------------------
-// Devices
+// gpsd: service, options, devices, log
 // ---------------------------------------------------------------------------
 let configuredDevices = [];
+const RESTART = { label: 'Restart gpsd', run: () => serviceAction(null, 'restart') };
 
-async function scanDevices() {
-    const el = document.getElementById('available-devices');
-    el.innerHTML = '<li class="empty-state"><span class="spinner"></span>Scanning...</li>';
-
-    if (configuredDevices.length === 0) {
-        const startup = await api('GET', 'startup');
-        configuredDevices = startup.configured_devices || [];
-    }
-
-    const data = await api('GET', 'devices');
-    if (!data.devices || data.devices.length === 0) {
-        el.innerHTML = '<li class="empty-state">No GPS devices found</li>';
+async function refreshStatus() {
+    let data;
+    try {
+        data = await api('GET', 'status');
+    } catch (e) {
+        showBadge('service-badge', '', 'Unknown');
         return;
     }
-    el.innerHTML = data.devices.map(d => `
-        <li class="device-item">
-            <input type="checkbox" value="${d.path}" class="device-checkbox"
-                   ${configuredDevices.includes(d.path) ? 'checked' : ''}>
-            <div>
-                <span class="device-path">${d.path}</span>
-                ${d.description ? `<div class="device-desc">${d.description}</div>` : ''}
-                <div class="device-desc">${d.type}</div>
-            </div>
-        </li>
-    `).join('');
+    showBadge('service-badge', data.running ? 'green' : 'red', data.running ? 'Running' : 'Stopped');
+    $('gpsd-start').hidden = data.running;
+    show('st-pid', data.pid || '--');
+    show('st-version', data.version || '--');
+    show('st-path', data.gpsd_path || '--');
+    showBadge('st-perms', data.has_permissions ? 'green' : 'yellow', data.has_permissions ? 'OK' : 'Limited');
+
+    const active = new Set(data.devices || []);
+    const all = [...new Set([...configuredDevices, ...active])].sort();
+    $('active-devices').innerHTML = all.map(d =>
+        `<li><span class="path grow">${escapeHtml(d)}</span><span class="badge ${active.has(d) ? 'green' : 'red'}">${active.has(d) ? 'Active' : 'Inactive'}</span></li>`).join('')
+        || '<li class="hint">None</li>';
+    const errors = data.errors || [];
+    $('errors-list').hidden = !errors.length;
+    $('errors-list').innerHTML = errors.map(e => `<li>${escapeHtml(e)}</li>`).join('');
+    try {
+        configuredDevices = (await api('POST', 'devices/rescan')).active || [];
+    } catch (e) { /* the next time */ }
+}
+
+async function serviceAction(btn, action) {
+    if (action === 'stop' && !await confirmDialog('Stop gpsd?', 'All programs that use gpsd get no position until you start it again.', 'Stop gpsd', true)) return;
+    await busy(btn?.closest('.menu-list') ? null : btn, () => send(action));
+    setTimeout(async () => {
+        if (action === 'restart') configuredDevices = [];
+        await refreshStatus();
+        if (action === 'restart') scanDevices();
+        if (isOpen('gpsd')) refreshLogs();
+        refreshHealth();
+    }, 1000);
+}
+
+async function loadOptions() {
+    const data = await api('GET', 'options');
+    $('options-list').innerHTML = Object.entries(data.options).map(([flag, info]) => `
+        <label class="option"><span class="grow"><span class="path">${escapeHtml(flag)}</span><br><span class="hint">${escapeHtml(info.description)}</span></span>
+            <span class="switch"><input type="checkbox" role="switch" value="${escapeHtml(flag)}" ${info.enabled ? 'checked' : ''} data-change="toggleOption"><span></span></span></label>`).join('');
+}
+
+async function toggleOption(box) {
+    const data = await send('options', { flag: box.value, enabled: box.checked }, RESTART);
+    if (!data?.success) box.checked = !box.checked;
+}
+
+async function scanDevices() {
+    const list = $('available-devices');
+    if (!configuredDevices.length) configuredDevices = (await api('GET', 'startup')).configured_devices || [];
+    const devices = (await api('GET', 'devices')).devices || [];
+    list.innerHTML = devices.map(d => `
+        <li><label><input type="checkbox" class="device-checkbox" value="${escapeHtml(d.path)}" ${configuredDevices.includes(d.path) ? 'checked' : ''}>
+            <span><span class="path">${escapeHtml(d.path)}</span><br><span class="hint">${escapeHtml(d.description || d.type)}</span></span></label></li>`).join('')
+        || '<li class="hint">No serial devices found</li>';
 }
 
 async function applyDevices() {
-    const checked = [...document.querySelectorAll('.device-checkbox:checked')].map(c => c.value);
-
-    // Allow empty selection only if custom GPS is enabled
-    const isMCodeEnabled = converterWanted;
-
-    if (checked.length === 0 && !isMCodeEnabled) {
-        toast('No devices selected. Enable custom GPS to use no devices.', 'error');
+    const devices = [...document.querySelectorAll('.device-checkbox:checked')].map(c => c.value);
+    if (!devices.length && !converterWanted) {
+        toast('Choose a device, or enable a custom receiver', false);
         return;
     }
-    const data = await api('POST', 'devices', { devices: checked });
-    toast(data.message, data.success ? 'success' : 'error');
+    await send('devices', { devices }, RESTART);
 }
 
 async function clearDevices() {
-    if (!confirm('Clear all GPS devices? (only if using custom GPS receiver)')) {
-        return;
-    }
-    const data = await api('POST', 'devices', { devices: [] });
-    toast(data.message, data.success ? 'success' : 'error');
+    if (!await confirmDialog('Clear all devices?', 'gpsd then reads no receiver itself, and not the custom receiver either until you add it to gpsd again.', 'Clear all', true)) return;
+    await send('devices', { devices: [] }, RESTART);
 }
 
-async function enableSatReporting(btn) {
-    btn.disabled = true;
-    const original = btn.textContent;
-    btn.innerHTML = '<span class="spinner"></span>Enabling...';
+async function refreshLogs() {
+    const el = $('log-output');
     try {
-        const data = await api('POST', 'gps/enable-satellite-reporting');
-        toast(data.message, data.success ? 'success' : 'error');
-    } finally {
-        btn.disabled = false;
-        btn.textContent = original;
-    }
-}
-
-async function restartReceiver(btn, mode) {
-    if (mode === 'cold' && !confirm('Cold restart will wipe all assistance data. Re-acquiring a fix will take 30+ seconds. Continue?')) {
-        return;
-    }
-    btn.disabled = true;
-    const original = btn.textContent;
-    btn.innerHTML = '<span class="spinner"></span>Sending...';
-    try {
-        const data = await api('POST', 'gps/restart-receiver', { mode });
-        toast(data.message, data.success ? 'success' : 'error');
-    } finally {
-        btn.disabled = false;
-        btn.textContent = original;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GPS info via WebSocket
-// ---------------------------------------------------------------------------
-let lastGpsData = null;
-let lastFixLocal = null;  // local performance.now() at the last fix: no clock involved
-let lastUpdateLocal = 0;  // local performance.now() when we got the last message
-let ws = null;
-let wsReconnectDelay = 1000;
-
-function connectGpsWs() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/ws/gps`;
-    setConnState('connecting');
-    try {
-        ws = new WebSocket(url);
+        el.textContent = (await api('GET', 'logs')).logs || 'The log is empty';
     } catch (e) {
-        setConnState('disconnected', e.message);
-        scheduleReconnect();
-        return;
+        el.textContent = 'gpsd Manager does not answer';
     }
-
-    ws.onopen = () => {
-        wsReconnectDelay = 1000;
-    };
-    ws.onmessage = (event) => {
-        try {
-            const data = JSON.parse(event.data);
-            handleGpsUpdate(data);
-        } catch (e) { /* ignore parse errors */ }
-    };
-    ws.onerror = () => { /* handled in onclose */ };
-    ws.onclose = () => {
-        setConnState('disconnected');
-        scheduleReconnect();
-    };
-}
-
-function scheduleReconnect() {
-    setTimeout(connectGpsWs, wsReconnectDelay);
-    wsReconnectDelay = Math.min(wsReconnectDelay * 1.5, 10000);
-}
-
-function setConnState(state, detail) {
-    const pill = document.getElementById('conn-pill');
-    if (!pill) return;
-    pill.className = `conn-pill ${state}`;
-    let label = 'Disconnected';
-    if (state === 'connecting') label = 'Connecting…';
-    else if (state === 'connected') label = 'Live';
-    else if (state === 'stale') label = 'Stale';
-    else if (state === 'disconnected') label = 'Disconnected';
-    pill.innerHTML = `<span class="dot"></span>${label}`;
-    if (detail) pill.title = detail; else pill.removeAttribute('title');
-}
-
-function handleGpsUpdate(data) {
-    lastGpsData = data;
-    lastUpdateLocal = performance.now();
-
-    renderGpsTime(data.gps_time || {});
-    setText('gps-h-accuracy', fmt(data.h_accuracy_m, 'm', 1));
-    if (data.fix_age_s !== null && data.fix_age_s !== undefined) {
-        lastFixLocal = performance.now() - data.fix_age_s * 1000;
-    }
-
-    if (!data.connected) {
-        setConnState('disconnected', data.error || 'gpsd unreachable');
-        showGpsError(data.error || 'gpsd unreachable');
-        return;
-    }
-    setConnState('connected');
-
-    renderGps(data);
-}
-
-function fmtIsoTime(iso) {
-    // "2026-12-28T15:28:09Z" -> "2026-12-28 15:28:09", keeping a UTC offset if there is one
-    return iso ? iso.replace('T', ' ').replace(/\.\d+/, '').replace('Z', '') : '--';
-}
-
-function renderGpsTime(t) {
-    const fromComputer = t.source === 'computer clock';
-    setText('gps-time', fmtIsoTime(t.utc) + (fromComputer && t.utc ? ' (computer clock, not GPS)' : ''));
-    setText('gps-time-local', fmtIsoTime(t.local));
-    const diff = t.clock_minus_gps_s;
-    let diffText = '--';
-    if (diff !== null && diff !== undefined) {
-        diffText = Math.abs(diff) < 2 ? `correct (${diff.toFixed(1)} s)`
-            : `${Math.abs(diff).toFixed(1)} s ${diff > 0 ? 'ahead' : 'behind'}`;
-    }
-    setText('gps-clock-diff', diffText);
-    setText('gps-network-time', t.network_synced === true ? 'synchronised'
-        : t.network_synced === false ? 'not synchronised' : 'unknown');
-    const weekText = {
-        'network': 'network time',
-        'receiver': 'receiver',
-        'last known': 'last known time (may be off by whole weeks)',
-    };
-    setText('gps-week-source', weekText[t.week_source] || '--');
-}
-
-function showGpsError(msg) {
-    const el = document.getElementById('gps-fix');
-    if (el) el.innerHTML = `<span class="badge badge-red">Unavailable</span>`;
-    setText('gps-error-detail', msg);
-    const detail = document.getElementById('gps-error-row');
-    if (detail) detail.style.display = msg ? 'flex' : 'none';
-}
-
-function renderGps(data) {
-    const detail = document.getElementById('gps-error-row');
-    if (detail) detail.style.display = 'none';
-
-    const fixColors = { 'No fix': 'badge-red', '2D fix': 'badge-yellow', '3D fix': 'badge-green' };
-    const fixClass = fixColors[data.fix] || 'badge-red';
-    document.getElementById('gps-fix').innerHTML = `<span class="badge ${fixClass}">${data.fix}</span>`;
-    document.getElementById('gps-status').innerHTML = data.status
-        ? `<span class="badge badge-yellow">${data.status}</span>`
-        : '';
-
-    setText('gps-lat', fmt(data.lat, '°', 7));
-    setText('gps-lon', fmt(data.lon, '°', 7));
-    setText('gps-alt', fmt(data.alt, 'm', 1));
-    setText('gps-alt-msl', fmt(data.alt_msl, 'm', 1));
-    setText('gps-geoid', fmt(data.geoid_sep, 'm', 2));
-
-    setText('gps-speed',
-        data.speed === null || data.speed === undefined ? '--' : fmtSpeed(data.speed));
-    setText('gps-track', fmt(data.track, '°', 1));
-    setText('gps-magtrack', fmt(data.magtrack, '°', 1));
-    setText('gps-magvar', fmt(data.magvar, '°', 2));
-    setText('gps-climb', fmt(data.climb, 'm/s', 2));
-
-    setText('gps-epx', fmt(data.epx, 'm', 2));
-    setText('gps-epy', fmt(data.epy, 'm', 2));
-    setText('gps-epv', fmt(data.epv, 'm', 2));
-    setText('gps-eps', fmt(data.eps, 'm/s', 2));
-    setText('gps-epd', fmt(data.epd, '°', 2));
-    setText('gps-epc', fmt(data.epc, 'm/s', 2));
-    setText('gps-ept', fmt(data.ept, 's', 4));
-
-    setText('gps-sats-used', data.satellites_used ?? '--');
-    setText('gps-sats-visible', data.satellites_visible ?? '--');
-    setText('gps-hvp-dop',
-        (data.hdop === null && data.vdop === null && data.pdop === null) ? '--' :
-        `${fmt(data.hdop, '', 1)} / ${fmt(data.vdop, '', 1)} / ${fmt(data.pdop, '', 1)}`);
-    setText('gps-tg-dop', fmtDopPair(data.tdop, data.gdop));
-    if (data.snr_avg !== null && data.snr_avg !== undefined) {
-        setText('gps-snr', `${data.snr_min} / ${data.snr_avg} / ${data.snr_max} (min/avg/max)`);
-    } else {
-        setText('gps-snr', '--');
-    }
-
-    renderConstellations(data.constellations || {});
-    renderSatTable(data.satellites || []);
-    renderSkyPlot(data.satellites || []);
-}
-
-function renderConstellations(consts) {
-    const body = document.querySelector('#gps-constellations tbody');
-    const names = Object.keys(consts).sort();
-    if (names.length === 0) {
-        body.innerHTML = '<tr><td colspan="3" class="empty-state">--</td></tr>';
-        return;
-    }
-    body.innerHTML = names.map(name => {
-        const c = consts[name];
-        return `<tr>`
-            + `<td><span class="gnss-badge ${gnssClass(name)}">${name}</span></td>`
-            + `<td class="num">${c.used}</td>`
-            + `<td class="num">${c.visible}</td>`
-            + `</tr>`;
-    }).join('');
-}
-
-function gnssClass(name) {
-    switch ((name || '').toLowerCase()) {
-        case 'gps':     return 'gnss-gps';
-        case 'glonass': return 'gnss-glonass';
-        case 'galileo': return 'gnss-galileo';
-        case 'beidou':  return 'gnss-beidou';
-        case 'qzss':    return 'gnss-qzss';
-        case 'sbas':    return 'gnss-sbas';
-        default:        return 'gnss-other';
-    }
-}
-
-function renderSatTable(sats) {
-    const body = document.querySelector('#gps-satellites tbody');
-    if (sats.length === 0) {
-        body.innerHTML = '<tr><td colspan="6" class="empty-state">--</td></tr>';
-        return;
-    }
-    body.innerHTML = sats.map(s => {
-        const ss = s.ss ?? null;
-        let ssCell;
-        if (ss !== null && ss > 0) {
-            // Map 0-50 dB-Hz onto the 60px track (clamped, with a 4% floor so faint sats show).
-            const fillPct = Math.max(4, Math.min(100, (ss / 50) * 100));
-            const color = snrColor(ss);
-            ssCell = `<div class="snr-cell">`
-                + `<span class="snr-track"><span class="snr-fill" style="width:${fillPct}%; background:${color};"></span></span>`
-                + `<span class="snr-num">${ss}</span>`
-                + `</div>`;
-        } else {
-            ssCell = '<span class="snr-empty">--</span>';
-        }
-        const usedBadge = s.used
-            ? '<span class="badge badge-green">yes</span>'
-            : '<span class="badge badge-gray">no</span>';
-        const gnssName = s.gnss || '--';
-        const elev = (s.elev !== null && s.elev !== undefined) ? `${s.elev}°` : '--';
-        const az   = (s.az   !== null && s.az   !== undefined) ? `${s.az}°`   : '--';
-        return `<tr>
-            <td class="num">${s.prn ?? '--'}</td>
-            <td><span class="gnss-badge ${gnssClass(gnssName)}">${gnssName}</span></td>
-            <td class="num">${elev}</td>
-            <td class="num">${az}</td>
-            <td class="num">${ssCell}</td>
-            <td class="center">${usedBadge}</td>
-        </tr>`;
-    }).join('');
+    el.scrollTop = el.scrollHeight;
 }
 
 // ---------------------------------------------------------------------------
-// Sky plot (SVG polar projection: zenith=center, horizon=outer ring)
+// Custom receiver
 // ---------------------------------------------------------------------------
-function renderSkyPlot(sats) {
-    const svg = document.getElementById('sky-plot');
-    if (!svg) return;
-    const cx = 100, cy = 100, rOuter = 90;
+let converterWanted = false;  // switched on by the user, whether or not it runs right now
+let converterRunning = false;
+let converterInUse = null;  // the settings it runs with
 
-    let g = '';
-    // Elevation rings (0°, 30°, 60°)
-    [0, 30, 60].forEach(elev => {
-        const r = ((90 - elev) / 90) * rOuter;
-        g += `<circle class="ring" cx="${cx}" cy="${cy}" r="${r}"/>`;
-        if (elev !== 0) {
-            g += `<text class="ring-label" x="${cx + 2}" y="${cy - r}">${elev}°</text>`;
-        }
-    });
-    // Crosshair / cardinal lines
-    g += `<line class="axis" x1="${cx - rOuter}" y1="${cy}" x2="${cx + rOuter}" y2="${cy}"/>`;
-    g += `<line class="axis" x1="${cx}" y1="${cy - rOuter}" x2="${cx}" y2="${cy + rOuter}"/>`;
-    g += `<text class="cardinal" x="${cx}" y="${cy - rOuter - 6}">N</text>`;
-    g += `<text class="cardinal" x="${cx}" y="${cy + rOuter + 6}">S</text>`;
-    g += `<text class="cardinal" x="${cx + rOuter + 6}" y="${cy}">E</text>`;
-    g += `<text class="cardinal" x="${cx - rOuter - 6}" y="${cy}">W</text>`;
-
-    sats.forEach(s => {
-        if (s.elev === null || s.elev === undefined || s.az === null || s.az === undefined) return;
-        const r = ((90 - s.elev) / 90) * rOuter;
-        const azRad = (s.az * Math.PI) / 180;
-        const x = cx + r * Math.sin(azRad);
-        const y = cy - r * Math.cos(azRad);
-        const color = snrColor(s.ss);
-        const usedClass = s.used ? 'sat' : 'sat sat-unused';
-        g += `<circle class="${usedClass}" cx="${x}" cy="${y}" r="5" fill="${color}"/>`;
-        if (s.prn !== null && s.prn !== undefined) {
-            g += `<text class="sat-label" x="${x}" y="${y}">${s.prn}</text>`;
-        }
-    });
-
-    svg.innerHTML = g;
+function converterForm() {
+    return { port: $('mcode-port').value, baudrate: parseInt($('mcode-baudrate').value), parser: $('mcode-parser-type').value };
 }
 
-// ---------------------------------------------------------------------------
-// Fix age + staleness tick
-// ---------------------------------------------------------------------------
-function tickStaleness() {
-    const ageEl = document.getElementById('fix-age');
-
-    // Fix age
-    if (lastFixLocal !== null) {
-        const ageSec = Math.max(0, (performance.now() - lastFixLocal) / 1000);
-        if (ageEl) {
-            ageEl.textContent = formatAge(ageSec);
-            ageEl.className = 'fix-age' + (ageSec > 30 ? ' very-stale' : ageSec > 5 ? ' stale' : '');
-        }
-    } else if (ageEl) {
-        ageEl.textContent = '';
-        ageEl.className = 'fix-age';
-    }
-
-    // Staleness of the WS connection
-    if (ws && ws.readyState === WebSocket.OPEN && lastUpdateLocal) {
-        const sinceLast = (performance.now() - lastUpdateLocal) / 1000;
-        if (sinceLast > 5) {
-            setConnState('stale', `${sinceLast.toFixed(1)}s since last gpsd update`);
-        } else if (lastGpsData && lastGpsData.connected) {
-            setConnState('connected');
-        }
-    }
+function updateStartButton() {
+    const btn = $('mcode-start-btn');
+    if (btn.classList.contains('busy')) return;
+    const changed = converterInUse && Object.entries(converterForm()).some(([key, value]) => value !== converterInUse[key]);
+    btn.textContent = converterRunning ? 'Apply changes' : 'Enable';
+    btn.disabled = !$('mcode-port').value || (converterRunning && !changed);
 }
 
-function formatAge(s) {
-    if (s < 2) return 'just now';
-    if (s < 60) return `${Math.round(s)}s ago`;
-    if (s < 3600) return `${Math.round(s / 60)}m ago`;
-    return `${Math.round(s / 3600)}h ago`;
-}
-
-// ---------------------------------------------------------------------------
-// MCODE Converter
-// ---------------------------------------------------------------------------
 async function scanMCodePorts() {
-    const select = document.getElementById('mcode-port');
-    select.innerHTML = '<option value="">Scanning...</option>';
-
+    const select = $('mcode-port');
+    const chosen = select.value;
     const data = await api('GET', 'devices');
-    if (!data.devices || data.devices.length === 0) {
-        select.innerHTML = '<option value="">No serial ports found</option>';
-        return;
-    }
+    const free = (data.devices || []).filter(d => !configuredDevices.includes(d.path));
+    select.replaceChildren(...free.map(d => new Option(d.description ? `${d.path} (${d.description})` : d.path, d.path)));
+    if (!free.length) select.add(new Option(data.devices?.length ? 'No free port, all are in use' : 'No serial port found', ''));
+    if (chosen) choosePort(chosen);
+    updateStartButton();
+}
 
-    // Filter out devices already in GPS devices
-    const usedDevices = new Set(configuredDevices);
-    const availableDevices = data.devices.filter(d => !usedDevices.has(d.path));
-
-    if (availableDevices.length === 0) {
-        select.innerHTML = '<option value="">No available ports (all in use)</option>';
-        return;
-    }
-
-    select.innerHTML = availableDevices.map(d => `
-        <option value="${d.path}" title="${d.description}">${d.path} ${d.description ? '(' + d.description + ')' : ''}</option>
-    `).join('');
+function choosePort(port) {  // it may be missing from the list, as when it is unplugged
+    const select = $('mcode-port');
+    if (![...select.options].some(o => o.value === port)) select.add(new Option(port, port));
+    select.value = port;
 }
 
 async function loadMCodeConfig() {
-    try {
-        const data = await api('GET', 'converter/config');
-        const portSelect = document.getElementById('mcode-port');
-        const baudrateSelect = document.getElementById('mcode-baudrate');
-        const parserSelect = document.getElementById('mcode-parser-type');
-
-        // Set saved values. The port may be missing from the list, as when it is unplugged.
-        if (data.serial_port) {
-            const listed = [...portSelect.options].find(
-                o => o.value === data.serial_device || o.value === data.serial_port);
-            if (listed) {
-                portSelect.value = listed.value;
-            } else {
-                portSelect.add(new Option(data.serial_port, data.serial_port, true, true));
-            }
-        }
-        if (data.baudrate) {
-            baudrateSelect.value = data.baudrate;
-        }
-        if (data.parser_type) {
-            parserSelect.value = data.parser_type;
-        }
-    } catch (e) {
-        // Silently fail if config doesn't exist
+    const data = await api('GET', 'converter/config');
+    if (data.serial_port) {
+        const listed = [...$('mcode-port').options].find(o => o.value === data.serial_device || o.value === data.serial_port);
+        choosePort(listed ? listed.value : data.serial_port);
     }
-}
-
-async function saveConverterConfig() {
-    const parserSelect = document.getElementById('mcode-parser-type');
-    try {
-        const result = await api('POST', 'converter/config', {
-            parser_type: parserSelect.value
-        });
-        if (result.success) {
-            toast('Parser type saved', 'success');
-        }
-    } catch (e) {
-        toast('Failed to save parser type', 'error');
-    }
+    if (data.baudrate) $('mcode-baudrate').value = data.baudrate;
+    if (data.parser_type) $('mcode-parser-type').value = data.parser_type;
+    converterInUse = data.serial_port ? converterForm() : null;
+    updateStartButton();
 }
 
 let detectedReceivers = [];
 
-async function findReceivers(askIndex) {
-    const ask = askIndex === undefined ? null : detectedReceivers[askIndex].path;
-    const btn = document.getElementById('detect-btn');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner"></span>Listening...';
-    try {
-        const data = await api('POST', 'receivers/detect', { ask });
-        toast(data.message, data.success ? 'success' : 'error');
-        if (!data.success) return;
-        if (ask === null) detectedReceivers = data.receivers;
-        else detectedReceivers[askIndex] = data.receivers[0];
+function openFinder() {
+    $('finder').showModal();
+    findReceivers();
+}
+
+async function findReceivers() {
+    $('detected-receivers').innerHTML = '<li class="hint">Listening…</li>';
+    const data = await busy($('detect-btn'), () => searchPorts(null));
+    if (data) {
+        detectedReceivers = data.receivers;
         renderReceivers(data.suggested);
-    } finally {
-        btn.disabled = false;
-        btn.textContent = 'Find Receivers';
+    } else {
+        $('detected-receivers').innerHTML = '';
     }
 }
 
+async function askReceiver(btn, index) {
+    const data = await busy(btn, () => searchPorts(detectedReceivers[index].path));
+    if (!data) return;
+    detectedReceivers[index] = data.receivers[0];
+    renderReceivers(data.suggested);
+}
+
+async function searchPorts(ask) {
+    try {
+        const data = await api('POST', 'receivers/detect', { ask });
+        if (data.success) return data;
+        toast(data.message, false);
+    } catch (e) {
+        toast('gpsd Manager does not answer', false);
+    }
+    return null;
+}
+
 function renderReceivers(suggested) {
-    document.getElementById('detected-receivers').innerHTML = detectedReceivers.map((r, i) => {
+    $('detected-receivers').innerHTML = detectedReceivers.map((r, i) => {
         let what = 'format not recognised', button = '';
         if (r.format) {
             what = `${r.label}, ${r.baudrate} baud`;
-            button = `<button class="btn${r.path === suggested ? ' btn-green' : ''}" onclick="useReceiver(${i})">Choose</button>`;
+            button = `<button class="btn btn-small${r.path === suggested ? ' btn-primary' : ''}" data-do="useReceiver" data-arg="${i}">Choose</button>`;
         } else if (r.in_use) {
             what = `in use by ${r.in_use}`;
         } else if (r.error) {
             what = r.error;
         } else if (r.silent) {
             what = 'sends nothing';
-            button = `<button class="btn" onclick="findReceivers(${i})" title="Sends 'mcode atak enable'. Only for a receiver: other devices may react to it.">Ask for MCODE</button>`;
+            button = `<button class="btn btn-small" data-do="askReceiver" data-arg="${i}" title="Sends 'mcode atak enable'. Only for a receiver: other devices may react to it.">Ask for MCODE</button>`;
         }
-        return `<li class="device-item"><div style="flex:1;"><span class="device-path">${escapeHtml(r.path)}</span>
-            <div class="device-desc">${escapeHtml(r.description || '')} ${escapeHtml(what)}</div></div>${button}</li>`;
-    }).join('');
+        return `<li><span class="grow"><span class="path">${escapeHtml(r.path)}</span><br><span class="hint">${escapeHtml([r.description, what].filter(Boolean).join(' · '))}</span></span>${button}</li>`;
+    }).join('') || '<li class="hint">No serial ports found. Plug the receiver in and search again.</li>';
 }
 
-function useReceiver(index) {
+function useReceiver(btn, index) {
     const r = detectedReceivers[index];
+    closeDialog(btn);
     if (r.use === 'converter') {
-        const port = document.getElementById('mcode-port');
-        if (![...port.options].some(o => o.value === r.path)) port.add(new Option(r.path, r.path));
-        port.value = r.path;
-        document.getElementById('mcode-baudrate').value = r.baudrate;
-        document.getElementById('mcode-parser-type').value = r.format;
-        toast(converterWanted ? 'Filled in. Click Disable, then Enable to change to it.' : 'Filled in. Click Enable to use it.');
+        choosePort(r.path);
+        $('mcode-baudrate').value = r.baudrate;
+        $('mcode-parser-type').value = r.format;
+        updateStartButton();
+        toast(`Filled in. Click ${converterRunning ? 'Apply changes' : 'Enable'} to use it.`);
     } else {
         const box = [...document.querySelectorAll('.device-checkbox')].find(c => c.value === r.path);
         if (box) box.checked = true;
-        toast('gpsd reads this receiver itself. It is ticked under GPS Devices: click Apply Selected, then restart gpsd.');
+        location.hash = 'gpsd';
+        toast('gpsd reads this receiver itself. It is ticked here: click Apply selection.');
     }
 }
 
-let converterWanted = false;  // the user has switched it on, whether or not it runs right now
+const VALUE_GROUPS = {
+    Position: {
+        lat: ['Latitude', v => `${Math.abs(v).toFixed(6)}° ${v < 0 ? 'S' : 'N'}`], lon: ['Longitude', v => `${Math.abs(v).toFixed(6)}° ${v < 0 ? 'W' : 'E'}`],
+        mgrs: ['MGRS', v => v], alt: ['Altitude above sea level', v => fmt(v, 'm', 2)], alt_hae: ['Altitude above ellipsoid', v => fmt(v, 'm', 2)],
+        geoid_sep: ['Geoid separation', v => fmt(v, 'm', 2)], course: ['Course', v => fmt(v, '°', 1)],
+    },
+    Quality: {
+        has_fix: ['Position', v => v ? 'yes' : 'no'], fix_quality: ['Fix', v => ({ 0: 'none', 1: 'GPS', 2: 'GPS with corrections' }[v] || `${v} (unknown)`)],
+        h_accuracy_m: ['Horizontal accuracy', v => fmt(v, 'm', 2)], hdop: ['HDOP', v => fmt(v, '', 2)], satellites_used: ['Satellites used', v => v],
+    },
+    Time: { week: ['GPS week (as received)', v => v], tow: ['Second of the week', v => v] },
+};
+
+function renderValues(debug) {
+    const parsed = debug?.parsed_fields;
+    const group = (title, rows) => rows.length ? `<div><h3>${title}</h3><dl class="rows">${rows.map(([name, value]) =>
+        `<div class="row"><dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl></div>` : '';
+    let html = '';
+    if (parsed) {
+        for (const [title, fields] of Object.entries(VALUE_GROUPS)) {
+            html += group(title, Object.entries(fields).filter(([key]) => known(parsed[key])).map(([key, [name, format]]) => [name, format(parsed[key])]));
+        }
+        html += group('Meaning not confirmed', Object.entries(parsed.raw_fields || {}));
+    }
+    $('mcode-values').innerHTML = html || '<p class="hint">Values appear here when the receiver is enabled and sends data.</p>';
+}
 
 async function refreshMCodeStatus() {
-    const data = await api('GET', 'converter/status');
-    const statusEl = document.getElementById('mcode-status');
-    const platformEl = document.getElementById('mcode-platform');
-    const startBtn = document.getElementById('mcode-start-btn');
-    const stopBtn = document.getElementById('mcode-stop-btn');
-    const addBtn = document.getElementById('mcode-add-btn');
-    const gpsdRow = document.getElementById('mcode-gpsd-row');
-    const gpsdStatus = document.getElementById('mcode-in-config');
-    const debugDiv = document.getElementById('mcode-debug');
-    const errorsDiv = document.getElementById('mcode-errors');
-    const errorsList = document.getElementById('mcode-errors-list');
-
-    // Show platform
-    if (data.platform) {
-        platformEl.textContent = data.platform;
+    let data;
+    try {
+        data = await api('GET', 'converter/status');
+    } catch (e) {
+        showBadge('receiver-badge', '', 'Unknown');
+        return;
     }
-
     converterWanted = Boolean(data.wanted);
-    statusEl.title = data.detail || '';
+    converterRunning = data.running && data.mode === 'serial';
+    const labels = {
+        receiving: ['green', 'Receiving'], manual: ['blue', 'Fixed position in use'], waiting: ['yellow', 'Waiting for the receiver'],
+        starting: ['yellow', 'Starting'], unrecognised: ['yellow', 'Data not recognised'],
+    };
+    const [color, label] = data.running ? labels[data.state] || ['', data.state] : converterWanted ? ['yellow', 'Restarting'] : ['', 'Off'];
+    showBadge('receiver-badge', color, label, data.detail || '');
+    $('mcode-stop-btn').disabled = !converterWanted;
+    $('clear-devices-btn').hidden = !data.running;
+    updateStartButton();
 
-    if (data.running) {
-        const labels = {
-            receiving: 'Enabled', manual: 'Manual position',
-            waiting: 'Waiting for the receiver', starting: 'Starting',
-            unrecognised: 'Data not recognised',
-        };
-        const working = data.state === 'receiving' || data.state === 'manual';
-        statusEl.className = 'badge ' + (working ? 'badge-green' : 'badge-yellow');
-        statusEl.textContent = labels[data.state] || data.state;
-        startBtn.disabled = true;
-        stopBtn.disabled = false;
-        document.getElementById('mcode-parser-type').disabled = true;
-        errorsDiv.style.display = 'none';
+    const linux = data.platform === 'Linux';
+    $('mcode-add-btn').hidden = !(linux && data.running && !data.device_in_config);
+    $('mcode-gpsd-note').textContent = !data.running ? '' : !linux ? 'Offered on TCP port 2948'
+        : data.device_in_config ? 'gpsd reads from it' : 'gpsd does not read from it yet';
+    const problems = [...(data.running && data.state !== 'manual' && data.detail ? [data.detail] : []), ...(data.running ? [] : data.errors || []), data.save_error].filter(Boolean);
+    $('mcode-errors').hidden = !problems.length;
+    $('mcode-errors').innerHTML = problems.map(e => `<li>${escapeHtml(e)}</li>`).join('');
 
-        // Show "Clear All Devices" button when custom GPS is enabled
-        const clearBtn = document.getElementById('clear-devices-btn');
-        if (clearBtn) {
-            clearBtn.style.display = 'inline-block';
-        }
-
-        // Show debug info if available
-        if (data.debug) {
-            if (debugDiv) {
-                debugDiv.style.display = 'block';
-                debugDiv.style.visibility = 'visible';
-                console.log('Debug div shown, data exists:', Object.keys(data.debug).length, 'keys');
-            } else {
-                console.error('mcode-debug element not found');
-            }
-
-            // Display raw source data
-            const rawData = data.debug.raw_mcode || '';
-            if (rawData === 'manual position') {
-                // For manual position mode, clear buffer and show status
-                serialDataBuffer.length = 0;
-                updateSerialDisplay();
-            } else {
-                // For serial mode, use the complete buffer from converter
-                if (data.debug.serial_data_buffer && Array.isArray(data.debug.serial_data_buffer)) {
-                    serialDataBuffer.length = 0;
-                    serialDataBuffer.push(...data.debug.serial_data_buffer);
-                    console.log('Updated serial data buffer:', data.debug.serial_data_buffer.length, 'lines');
-                } else if (rawData) {
-                    // Fallback: add current raw data
-                    console.log('Using raw data fallback');
-                    addSerialData(rawData);
-                }
-                updateSerialDisplay();
-            }
-
-            const parsed = data.debug.parsed_fields || {};
-
-            // Organize fields into categories
-            const categories = {
-                'Position': ['lat', 'lon', 'alt', 'alt_hae', 'geoid_sep', 'h_accuracy_m', 'course'],
-                'Quality': ['fix_quality', 'hdop', 'satellites_used'],
-                'Time': ['week', 'tow', 'gps_sec'],
-            };
-
-            const fieldLabels = {
-                'lat': 'Latitude',
-                'lon': 'Longitude',
-                'alt': 'Altitude (sea level)',
-                'alt_hae': 'Altitude (ellipsoid)',
-                'geoid_sep': 'Geoid Separation',
-                'h_accuracy_m': 'Horizontal Accuracy',
-                'course': 'Course',
-                'fix_quality': 'Fix Quality',
-                'hdop': 'HDOP',
-                'satellites_used': 'Satellites',
-                'week': 'GPS Week (as received)',
-                'tow': 'Time of Week',
-                'gps_sec': 'GPS Seconds',
-            };
-
-            const fieldUnits = {
-                'alt': 'm',
-                'hdop': '',
-                'satellites_used': 'satellites',
-                'week': 'weeks',
-                'tow': 'seconds',
-                'gps_sec': 'seconds',
-            };
-
-            const fieldFormats = {
-                'lat': (v) => `${Math.abs(v).toFixed(5)}° ${v >= 0 ? 'N' : 'S'}`,
-                'lon': (v) => `${Math.abs(v).toFixed(5)}° ${v >= 0 ? 'E' : 'W'}`,
-                'alt': (v) => `${v.toFixed(2)} m`,
-                'alt_hae': (v) => `${v.toFixed(2)} m`,
-                'geoid_sep': (v) => `${v.toFixed(2)} m`,
-                'h_accuracy_m': (v) => `${v.toFixed(2)} m`,
-                'course': (v) => `${v.toFixed(1)}°`,
-                'hdop': (v) => `${v.toFixed(2)}`,
-                'satellites_used': (v) => `${v}`,
-                'week': (v) => `${v}`,
-                'tow': (v) => `${v.toFixed(3)}`,
-                'gps_sec': (v) => `${v}`,
-            };
-
-            let parsedHtml = '';
-            for (const [category, fields] of Object.entries(categories)) {
-                const hasFields = fields.some(f => parsed[f] !== undefined && parsed[f] !== null);
-                if (hasFields) {
-                    parsedHtml += `<div style="color:var(--text-dim); font-size:0.75rem; margin-top:0.5rem; margin-bottom:0.25rem;"><strong>${category}</strong></div>`;
-                    for (const field of fields) {
-                        const val = parsed[field];
-                        if (val !== undefined && val !== null) {
-                            let displayVal = val;
-                            if (typeof val === 'number' && fieldFormats[field]) {
-                                displayVal = fieldFormats[field](val);
-                            }
-                            const label = fieldLabels[field] || field;
-                            parsedHtml += `<div style="margin-left:0.5rem;">${label}: <span style="color:var(--blue);">${displayVal}</span></div>`;
-                        }
-                    }
-                }
-            }
-            const rawFields = Object.entries(parsed.raw_fields || {});
-            if (rawFields.length) {
-                parsedHtml += '<div style="color:var(--text-dim); font-size:0.75rem; margin-top:0.5rem; margin-bottom:0.25rem;"><strong>Meaning not confirmed (as received)</strong></div>';
-                for (const [name, val] of rawFields) {
-                    parsedHtml += `<div style="margin-left:0.5rem;">${name}: <span style="color:var(--blue);">${escapeHtml(val)}</span></div>`;
-                }
-            }
-            document.getElementById('mcode-debug-parsed').innerHTML = parsedHtml || '<div style="color:var(--text-dim);">No data yet</div>';
-
-            document.getElementById('mcode-debug-gga').textContent = data.debug.nmea_gga || '';
-            document.getElementById('mcode-debug-rmc').textContent = data.debug.nmea_rmc || '';
-
-            // Update GPS Quality section
-            const qualityDiv = document.getElementById('mcode-quality');
-            if (qualityDiv) {
-                const parsed = data.debug.parsed_fields || {};
-                if (Object.keys(parsed).length > 0) {
-                    qualityDiv.style.display = 'block';
-
-                    // Date/Time
-                    const time = data.debug.time || {};
-                    const datetimeVal = fmtIsoTime(time.utc)
-                        + (time.utc && time.source === 'computer clock' ? ' (computer clock, not GPS)' : '');
-                    document.getElementById('mcode-datetime').textContent = datetimeVal;
-
-                    // Fix quality
-                    const fixMap = { 0: 'No fix', 1: 'GPS', 2: 'GPS with corrections' };
-                    let fixVal = '--';
-                    if (parsed.fix_quality === undefined || parsed.fix_quality === null) {
-                        if (parsed.has_fix !== undefined) fixVal = parsed.has_fix ? 'Fix' : 'No fix';
-                    } else {
-                        if (parsed.fix_quality in fixMap) {
-                            fixVal = fixMap[parsed.fix_quality];
-                        } else {
-                            fixVal = `${parsed.fix_quality} (Unknown)`;
-                        }
-                    }
-                    document.getElementById('mcode-fix-quality').textContent = fixVal;
-
-                    // Satellites
-                    const satsVal = (parsed.satellites_used ?? null) !== null ? `${parsed.satellites_used} satellites` : '--';
-                    document.getElementById('mcode-satellites').textContent = satsVal;
-
-                    // HDOP (Horizontal Dilution of Precision)
-                    const hdopVal = (parsed.hdop ?? null) !== null ? `${parsed.hdop.toFixed(2)} (${parsed.hdop < 1 ? 'excellent' : parsed.hdop < 2 ? 'good' : parsed.hdop < 5 ? 'moderate' : 'poor'})` : '--';
-                    document.getElementById('mcode-hdop').textContent = hdopVal;
-
-                    // Position with direction indicators
-                    let posVal = '--';
-                    if ((parsed.lat ?? null) !== null && (parsed.lon ?? null) !== null) {
-                        const latDir = parsed.lat >= 0 ? 'N' : 'S';
-                        const lonDir = parsed.lon >= 0 ? 'E' : 'W';
-                        const latAbs = Math.abs(parsed.lat).toFixed(5);
-                        const lonAbs = Math.abs(parsed.lon).toFixed(5);
-                        posVal = `${latAbs}° ${latDir}, ${lonAbs}° ${lonDir}`;
-                    }
-                    document.getElementById('mcode-position').textContent = posVal;
-
-                    // Display MGRS if available
-                    document.getElementById('mcode-mgrs').textContent = parsed.mgrs || '--';
-                } else {
-                    qualityDiv.style.display = 'none';
-                }
-            }
-        } else {
-            debugDiv.style.display = 'none';
-            const qualityDiv = document.getElementById('mcode-quality');
-            if (qualityDiv) qualityDiv.style.display = 'none';
-        }
-
-        // Show GPSD config status (Linux only)
-        if (data.platform === 'Linux') {
-            gpsdRow.style.display = '';
-            if (data.device_in_config) {
-                gpsdStatus.className = 'badge badge-green';
-                gpsdStatus.textContent = 'Configured';
-                addBtn.style.display = 'none';
-            } else {
-                gpsdStatus.className = 'badge badge-yellow';
-                gpsdStatus.textContent = 'Not Configured';
-                addBtn.style.display = 'inline-block';
-                addBtn.disabled = false;
-            }
-        } else {
-            gpsdRow.style.display = 'none';
-            addBtn.style.display = 'none';
-        }
-    } else {
-        statusEl.className = 'badge ' + (data.wanted ? 'badge-yellow' : 'badge-red');
-        statusEl.textContent = data.wanted ? 'Restarting' : 'Disabled';
-        startBtn.disabled = false;
-        stopBtn.disabled = !data.wanted;
-        document.getElementById('mcode-parser-type').disabled = false;
-        addBtn.disabled = true;
-        addBtn.style.display = 'none';
-        gpsdRow.style.display = 'none';
-        debugDiv.style.display = 'none';
-
-        // Clear serial data buffer when converter stops
-        serialDataBuffer.length = 0;
-        updateSerialDisplay();
-
-        // Hide "Clear All Devices" button when custom GPS is disabled
-        const clearBtn = document.getElementById('clear-devices-btn');
-        if (clearBtn) {
-            clearBtn.style.display = 'none';
-        }
-
-        if (data.errors && data.errors.length > 0) {
-            errorsDiv.style.display = 'block';
-            errorsList.innerHTML = data.errors.map(e => `<li>${e}</li>`).join('');
-        } else {
-            errorsDiv.style.display = 'none';
-        }
-    }
+    renderValues(data.debug);
+    const raw = $('mcode-raw');
+    const atEnd = raw.scrollHeight - raw.scrollTop - raw.clientHeight < 20;
+    raw.textContent = data.mode === 'manual' ? 'A fixed position is in use' : (data.debug?.serial_data_buffer || []).join('\n') || 'Nothing received';
+    if (atEnd) raw.scrollTop = raw.scrollHeight;
+    $('mcode-nmea').textContent = data.debug ? `${data.debug.nmea_gga}\n${data.debug.nmea_rmc}` : 'Nothing sent';
 }
 
-async function startMCodeConverter() {
-    const port = document.getElementById('mcode-port').value;
-    const baudrate = parseInt(document.getElementById('mcode-baudrate').value);
-    const parserType = document.getElementById('mcode-parser-type').value;
-
-    const btn = document.getElementById('mcode-start-btn');
-    btn.disabled = true;
-    const original = btn.textContent;
-    btn.innerHTML = '<span class="spinner"></span>Enabling...';
-
-    try {
-        // Clear serial data buffer when switching formats
-        serialDataBuffer.length = 0;
-        updateSerialDisplay();
-
-        // Save parser type first, then start converter
-        await api('POST', 'converter/config', { parser_type: parserType });
-
-        const data = await api('POST', 'converter/start', { port, baudrate });
-        toast(data.message, data.success ? 'success' : 'error');
-        setTimeout(refreshMCodeStatus, 500);
-        loadManualPosition();
-    } finally {
-        btn.disabled = false;
-        btn.textContent = original;
-    }
+async function startMCodeConverter(btn) {
+    const form = converterForm();
+    await busy(btn, async () => {
+        try {
+            await api('POST', 'converter/config', { parser_type: form.parser });
+        } catch (e) { /* told by the next one */ }
+        return send('converter/start', { port: form.port, baudrate: form.baudrate });
+    });
+    converterInUse = form;
+    await refreshMCodeStatus();
+    loadManualPosition();
+    refreshHealth();
 }
 
-async function stopMCodeConverter() {
-    const btn = document.getElementById('mcode-stop-btn');
-    btn.disabled = true;
-    const original = btn.textContent;
-    btn.innerHTML = '<span class="spinner"></span>Disabling...';
-
-    try {
-        // Clear serial data buffer when stopping
-        serialDataBuffer.length = 0;
-        updateSerialDisplay();
-
-        const data = await api('POST', 'converter/stop');
-        toast(data.message, data.success ? 'success' : 'error');
-        setTimeout(refreshMCodeStatus, 500);
-        loadManualPosition();
-    } finally {
-        btn.disabled = false;
-        btn.textContent = original;
-    }
+async function stopMCodeConverter(btn) {
+    await busy(btn, () => send('converter/stop'));
+    await refreshMCodeStatus();
+    loadManualPosition();
+    refreshHealth();
 }
 
-async function addConverterToGpsd() {
-    const btn = document.getElementById('mcode-add-btn');
-    btn.disabled = true;
-    const original = btn.textContent;
-    btn.innerHTML = '<span class="spinner"></span>Adding...';
-
-    try {
-        const data = await api('POST', 'converter/add-to-gpsd');
-        toast(data.message, data.success ? 'success' : 'error');
-        setTimeout(async () => {
-            refreshMCodeStatus();
-            refreshStatus();
-            // Rescan and refresh devices after GPSD restart
-            const devicesData = await api('POST', 'devices/rescan');
-            configuredDevices = devicesData.active || [];
-            scanDevices();
-        }, 2000);
-    } finally {
-        btn.disabled = false;
-        btn.textContent = original;
-    }
+async function addConverterToGpsd(btn) {
+    await busy(btn, () => send('converter/add-to-gpsd'));
+    refreshMCodeStatus();
+    setTimeout(async () => {
+        await refreshStatus();
+        scanDevices();
+    }, 2000);
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,7 +893,7 @@ const terminalHistory = [];
 let terminalHistoryAt = 0;
 
 async function pollTerminal() {
-    if (!document.getElementById('terminal').open) return;
+    if (!isOpen('receiver') || $('panel-terminal').hidden) return;
     if (terminalPolling) {
         terminalPollAgain = true;
         return;
@@ -1184,28 +921,27 @@ async function pollTerminal() {
 
 function renderTerminalState(data) {
     terminalVia = data.via;
-    const state = document.getElementById('terminal-state');
-    state.className = 'badge ' + (data.ready ? 'badge-green' : data.via ? 'badge-yellow' : 'badge-gray');
+    const state = $('terminal-state');
+    state.className = 'badge ' + (data.ready ? 'green' : data.via ? 'yellow' : '');
     state.textContent = data.ready ? 'Connected' : data.via ? 'Receiver not connected' : 'Not connected';
     let hint = 'Connect opens the serial port chosen above, at its baud rate.';
     if (data.offline) {
         hint = 'gpsd Manager does not answer.';
     } else if (data.via === 'converter') {
-        hint = data.detail ? `${data.port}: ${data.detail}` : `${data.port}, through the converter. If the position messages stop for 10 seconds, it switches them on again. To prevent that, click Disable first.`;
+        hint = data.detail || 'Through the converter. If the position messages stop for 10 seconds, it switches them on again. To prevent that, click Disable first.';
     } else if (data.via === 'port') {
         hint = `${data.port}, ${data.baudrate} baud`;
     }
-    setText('terminal-hint', hint);
-    const btn = document.getElementById('terminal-connect-btn');
-    btn.style.display = data.via === 'converter' ? 'none' : '';
-    btn.textContent = data.via === 'port' ? 'Disconnect' : 'Connect';
-    document.getElementById('terminal-send-btn').disabled = !data.ready;
+    $('terminal-hint').textContent = hint;
+    $('terminal-connect-btn').hidden = data.via === 'converter';
+    $('terminal-connect-btn').textContent = data.via === 'port' ? 'Disconnect' : 'Connect';
+    $('terminal-send-btn').disabled = !data.ready;
 }
 
-function renderTerminal() {
-    const el = document.getElementById('terminal-output');
-    const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
-    const hide = document.getElementById('terminal-hide').checked;
+function renderTerminal(toEnd = false) {
+    const el = $('terminal-output');
+    const atEnd = toEnd || el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+    const hide = $('terminal-hide').checked;
     const shown = terminalEntries.filter(e => !(hide && e.kind === 'received' && POSITION_MESSAGE.test(e.text)));
     el.replaceChildren(...shown.map(e => {
         const line = document.createElement('div');
@@ -1215,7 +951,7 @@ function renderTerminal() {
         return line;
     }));
     const hidden = terminalEntries.length - shown.length;
-    setText('terminal-hidden', hidden ? `(${hidden} hidden)` : '');
+    $('terminal-hidden').textContent = hidden ? `(${hidden} hidden)` : '';
     if (atEnd) el.scrollTop = el.scrollHeight;
 }
 
@@ -1224,41 +960,31 @@ function clearTerminal() {
     renderTerminal();
 }
 
-async function toggleTerminalPort() {
-    const btn = document.getElementById('terminal-connect-btn');
-    btn.disabled = true;
-    try {
-        const data = terminalVia === 'port' ? await api('POST', 'terminal/disconnect')
-            : await api('POST', 'terminal/connect', {
-                port: document.getElementById('mcode-port').value,
-                baudrate: parseInt(document.getElementById('mcode-baudrate').value),
-            });
-        if (!data.success) toast(data.message, 'error');
-    } catch (e) {
-        toast('gpsd Manager does not answer', 'error');
-    } finally {
-        btn.disabled = false;
-    }
+async function toggleTerminalPort(btn) {
+    await busy(btn, async () => {
+        const { port, baudrate } = converterForm();
+        const data = terminalVia === 'port' ? await api('POST', 'terminal/disconnect') : await api('POST', 'terminal/connect', { port, baudrate });
+        if (!data.success) toast(data.message, false);
+    }).catch(() => toast('gpsd Manager does not answer', false));
     pollTerminal();
 }
 
 async function sendTerminal(event) {
     event.preventDefault();
-    if (document.getElementById('terminal-send-btn').disabled) return;
-    const input = document.getElementById('terminal-input');
+    if ($('terminal-send-btn').disabled) return;
+    const input = $('terminal-input');
     const text = input.value;
     try {
-        const data = await api('POST', 'terminal/send',
-            { text, line_end: document.getElementById('terminal-line-end').value });
+        const data = await api('POST', 'terminal/send', { text, line_end: $('terminal-line-end').value });
         if (!data.success) {
-            toast(data.message, 'error');
+            toast(data.message, false);
             return;
         }
     } catch (e) {
-        toast('Not sent, gpsd Manager does not answer', 'error');
+        toast('Not sent, gpsd Manager does not answer', false);
         return;
     }
-    if (text && terminalHistory[terminalHistory.length - 1] !== text) terminalHistory.push(text);
+    if (text && terminalHistory.at(-1) !== text) terminalHistory.push(text);
     terminalHistoryAt = terminalHistory.length;
     if (input.value === text) input.value = '';
     pollTerminal();
@@ -1273,153 +999,130 @@ function terminalKey(event) {
 }
 
 // ---------------------------------------------------------------------------
-// Manual GPS Position
+// Fixed position
 // ---------------------------------------------------------------------------
-async function setManualPosition() {
-    const lat = parseFloat(document.getElementById('manual-lat').value);
-    const lon = parseFloat(document.getElementById('manual-lon').value);
-    const alt = parseFloat(document.getElementById('manual-alt').value);
-    const speed_ms = 0;
+let average = null;
 
-    if (isNaN(lat) || isNaN(lon) || isNaN(alt)) {
-        toast('Please enter valid coordinates', 'error');
-        return;
-    }
-
-    if (lat < -90 || lat > 90) {
-        toast('Latitude must be between -90 and 90', 'error');
-        return;
-    }
-
-    if (lon < -180 || lon > 180) {
-        toast('Longitude must be between -180 and 180', 'error');
-        return;
-    }
-
-    const position = { lat, lon, alt, speed_ms, timestamp: new Date().toISOString() };
-
-    try {
-        const data = await api('POST', 'gps/manual-position', { position });
-        toast(data.message, data.success ? 'success' : 'error');
-        await loadManualPosition();
-
-        // Refresh converter status to show it's running
-        await refreshMCodeStatus();
-    } catch (e) {
-        toast('Failed to set position', 'error');
-    }
+function fillPosition(lat, lon, alt) {
+    $('manual-lat').value = lat;
+    $('manual-lon').value = lon;
+    $('manual-alt').value = known(alt) ? alt : '';
 }
 
-async function clearManualPosition() {
-    try {
-        const data = await api('POST', 'gps/manual-position', { position: null });
-        toast(data.message, data.success ? 'success' : 'error');
-        if (data.position) return;  // not cleared
+async function setManualPosition(event) {
+    event.preventDefault();
+    const [lat, lon, alt] = ['lat', 'lon', 'alt'].map(k => parseFloat($('manual-' + k).value));
+    await busy(event.submitter, () => send('gps/manual-position', { position: { lat, lon, alt, speed_ms: 0 } }));
+    await loadManualPosition();
+    refreshMCodeStatus();
+    refreshHealth();
+}
 
-        document.getElementById('manual-lat').value = '';
-        document.getElementById('manual-lon').value = '';
-        document.getElementById('manual-alt').value = '';
-        document.getElementById('manual-position-status').innerHTML = '';
-        await refreshMCodeStatus();
-    } catch (e) {
-        toast('Failed to clear position', 'error');
-    }
+async function clearManualPosition(btn) {
+    const data = await busy(btn, () => send('gps/manual-position', { position: null }));
+    if (data && !data.position) $('manual-form').reset();
+    await loadManualPosition();
+    refreshMCodeStatus();
+    refreshHealth();
 }
 
 async function loadManualPosition() {
-    try {
-        const data = await api('GET', 'gps/manual-position');
-        const position = data.position;
-        if (position) {
-            document.getElementById('manual-lat').value = position.lat;
-            document.getElementById('manual-lon').value = position.lon;
-            document.getElementById('manual-alt').value = position.alt;
-            document.getElementById('manual-position-status').innerHTML =
-                `<span style="color:${data.active ? 'var(--green)' : 'var(--text-dim)'};">${data.active ? '✓ Position in use' : 'Saved, not in use'}: ${position.lat.toFixed(6)}, ${position.lon.toFixed(6)}, ${position.alt.toFixed(1)}m</span>`;
-        }
-    } catch (e) {
-        // Ignore errors loading position
-    }
+    const { position, active } = await api('GET', 'gps/manual-position');
+    $('manual-badge').className = 'badge ' + (active ? 'blue' : '');
+    $('manual-badge').textContent = active ? 'In use' : position ? 'Saved, not in use' : 'Not in use';
+    $('manual-clear').disabled = !position;
+    if (position) fillPosition(position.lat, position.lon, position.alt);
 }
 
-let average = null;
+function fillCurrent() {
+    if (!gps || !known(gps.lat)) {
+        toast('There is no position yet', false);
+        return;
+    }
+    const level = gps.receiver?.alt ?? gps.alt_msl;
+    fillPosition(gps.lat, gps.lon, known(level) ? level.toFixed(1) : null);
+}
 
-async function toggleAverage() {
-    const minutes = average && average.running ? 0 : Number(document.getElementById('average-minutes').value);
-    const data = await api('POST', 'gps/average', { minutes });
-    toast(data.message, data.success ? 'success' : 'error');
+async function toggleAverage(btn) {
+    const minutes = average?.running ? 0 : Number($('average-minutes').value);
+    await busy(btn, () => send('gps/average', { minutes }));
     refreshAverage();
 }
 
 async function refreshAverage() {
-    average = await api('GET', 'gps/average');
-    const result = average.result;
-    document.getElementById('average-btn').textContent = average.running ? 'Stop Averaging' : 'Average Receiver Position';
-    document.getElementById('average-use-btn').style.display = result && !average.running ? '' : 'none';
-    let text = '';
-    if (average.running) {
-        text = `Averaging: ${Math.floor(average.elapsed_s / 60)} of ${Math.round(average.duration_s / 60)} min, ${average.count} positions. `;
-    } else if (average.duration_s && !result) {
-        text = 'No position was received while averaging.';
+    try {
+        average = await api('GET', 'gps/average');
+    } catch (e) {
+        return;
     }
+    const { running, result, count, elapsed_s: elapsed, duration_s: duration } = average;
+    $('average-btn').textContent = running ? 'Stop' : 'Start averaging';
+    $('average-minutes').disabled = running;
+    $('average-use-btn').hidden = !result || running;
+    $('average-progress').hidden = !running;
+    $('average-progress').value = duration ? elapsed / duration : 0;
+    let text = '';
+    if (running) text = `${Math.floor(elapsed / 60)} of ${Math.round(duration / 60)} min, ${count} positions. `;
+    else if (duration && !result) text = 'No position was received while averaging.';
     if (result) {
-        text += `${result.lat.toFixed(7)}, ${result.lon.toFixed(7)}, ${fmt(result.alt, 'm', 1)}; 95 % within ${result.spread_m.toFixed(1)} m (${average.count} positions).`;
+        text += `${result.lat.toFixed(7)}, ${result.lon.toFixed(7)}, ${fmt(result.alt, 'm', 1)}; 95 % within ${result.spread_m.toFixed(1)} m (${count} positions).`;
         if (result.moved) text += ' The receiver seems to have been moved: do not use this.';
     }
-    setText('average-status', text);
+    $('average-status').textContent = text;
 }
 
 function useAverage() {
-    const result = average.result;
-    document.getElementById('manual-lat').value = result.lat;
-    document.getElementById('manual-lon').value = result.lon;
-    if (result.alt !== null) document.getElementById('manual-alt').value = result.alt;
-    toast('Average filled in. Click Set Position to use it.');
+    const { lat, lon, alt } = average.result;
+    fillPosition(lat, lon, alt);
+    toast('Filled in. Click Use this position to apply it.');
 }
 
 // ---------------------------------------------------------------------------
-// Logs
+// Start
 // ---------------------------------------------------------------------------
-async function refreshLogs() {
-    const el = document.getElementById('log-output');
-    el.textContent = 'Loading...';
-    const data = await api('GET', 'logs');
-    el.textContent = data.logs || 'No logs available';
-    el.scrollTop = el.scrollHeight;
+function every(seconds, work, page) {
+    setInterval(() => { if (!document.hidden && (!page || isOpen(page))) work(); }, seconds * 1000);
 }
 
-// ---------------------------------------------------------------------------
-// Init
-// ---------------------------------------------------------------------------
 async function init() {
+    listen();
+    markTheme();
+    renderCopyMenu();
+    renderSatellites([], {}, null);
+    openTab($('tab-values'));
+    openPage();
+    connectGpsWs();
+    refreshHealth();
+    refreshMCodeStatus();
+    every(1, tick);
+    every(1, pollTerminal, 'receiver');
+    every(5, refreshHealth);
+    every(5, refreshClock);
+    every(15, refreshStatus);
+    every(2, refreshMCodeStatus, 'receiver');
+    every(15, refreshMCodeStatus);
+    every(2, () => { if (average?.running) refreshAverage(); }, 'position');
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        refreshHealth();
+        refreshClock();
+        refreshMCodeStatus();
+    });
+
     const startup = await api('GET', 'startup');
     configuredDevices = startup.configured_devices || [];
-    checkStartup();
-    refreshHealth();
-    refreshClock();
+    if (startup.issues?.length) {
+        const banner = $('startup-banner');
+        banner.textContent = startup.issues.join(' ');
+        banner.classList.toggle('error', !startup.installed);
+        banner.hidden = false;
+    }
     refreshStatus();
     loadOptions();
     scanDevices();
-    scanMCodePorts().then(loadMCodeConfig);
     loadManualPosition();
     refreshAverage();
-    refreshMCodeStatus();
-    connectGpsWs();
-    document.getElementById('terminal-input').addEventListener('keydown', terminalKey);
-
-    // Add event listener for parser type changes
-    const parserSelect = document.getElementById('mcode-parser-type');
-    if (parserSelect) {
-        parserSelect.addEventListener('change', saveConverterConfig);
-    }
+    await scanMCodePorts();
+    loadMCodeConfig();
 }
 init();
-
-setInterval(refreshHealth, 5000);
-setInterval(refreshClock, 5000);
-setInterval(() => { if (clockData) renderClock(); }, 1000);
-setInterval(refreshStatus, 15000);
-setInterval(refreshMCodeStatus, 15000);
-setInterval(tickStaleness, 1000);
-setInterval(pollTerminal, 1000);
-setInterval(() => { if (average && average.running) refreshAverage(); }, 2000);

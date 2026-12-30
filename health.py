@@ -46,22 +46,22 @@ def _verdict(mode, converter, checks, gps_time, line_age_s) -> tuple[str, str]:
         if "ermission" in (converter["detail"] or ""):
             return "error", "gpsd Manager may not open the serial port. Add its user to the group dialout and restart it."
         if converter["state"] == "unrecognised":
-            return "error", "The receiver sends data that is not recognised. Check the baud rate and data format, or click Find Receivers."
+            return "error", "The receiver sends data that is not recognised. Check the baud rate and data format, or click Find receivers."
         return "error", "The receiver does not answer. Check its cable and power, and the chosen port."
     if mode == "serial" and (line_age_s is None or line_age_s > LINE_MAX_AGE_S):
         return "error", "The receiver has stopped sending. Unplug it and plug it in again."
     if checks["gpsd_running"] is False:
-        return "error", "gpsd is not running. Click Start under Service Status."
+        return "error", "gpsd is not running. Click Start on the page gpsd."
     if mode is None and not checks["receiver_connected"]:
-        return "error", "gpsd gets no data. Choose a receiver under GPS Devices or Custom GPS Receiver."
+        return "error", "gpsd gets no data. Choose a receiver on the page Receiver or gpsd."
     if not checks["fix"]:
         return "error", "The receiver has no position yet. Give its antenna a clear view of the sky and wait a few minutes."
     if mode == "serial" and gps_time["utc"] is None:  # gpsd reports nothing without it
         return "error", "The receiver gives a position but no time. Wait a few minutes."
     if checks["gpsd_receiving"] is False:
         if converter["running"] and not converter["device_in_config"]:
-            return "error", "gpsd does not read from the converter. Click Add to GPSD."
-        return "error", "gpsd does not pass on the position yet. If this lasts over a minute, click Restart under Service Status."
+            return "error", "gpsd does not read from the converter. Click Add to gpsd on the page Receiver."
+        return "error", "gpsd does not pass on the position yet. If this lasts over a minute, click Restart on the page gpsd."
     if converter.get("save_error"):
         return "warning", f"It works, but will not after a restart: settings cannot be saved in {config_dir()}. Check its permissions and free space."
     if mode == "manual":

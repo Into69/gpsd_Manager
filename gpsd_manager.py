@@ -32,7 +32,7 @@ from storage import config_dir, debug_file, read_json, take_over, write_json
 from system_clock import SystemClock
 from terminal import LINE_ENDS, SerialTerminal, check_command
 
-__version__ = "1.3.0"  # shown in the title bar: raise it with every release
+__version__ = "1.4.0"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"

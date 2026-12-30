@@ -28,7 +28,7 @@ DIRECT = {"wanted": None, "running": False, "state": "stopped"}  # gpsd reads th
     ({}, {"connected": False}, "failed", 0.5, "error", "gpsd is not running"),
     ({}, NO_FIX, "active", 0.5, "error", "sky"),
     ({}, {"fix_age_s": 60}, "active", 0.5, "error", "Restart"),
-    ({"device_in_config": False}, {"fix_age_s": None}, "active", 0.5, "error", "Add to GPSD"),
+    ({"device_in_config": False}, {"fix_age_s": None}, "active", 0.5, "error", "Add to gpsd"),
     ({}, {"gps_time": {"utc": None, "trusted": False}}, "active", 0.5, "error", "no time"),
     ({}, {"gps_time": {"utc": "x", "trusted": False}}, "active", 0.5, "warning", "weeks"),
     ({"wanted": "manual", "state": "manual"}, {}, "active", None, "warning", "by hand"),
