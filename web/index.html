@@ -25,6 +25,40 @@
             <div id="health-checks" class="health-checks"></div>
         </div>
 
+        <!-- Clocks -->
+        <div class="card" id="clock-card">
+            <h2>Clocks (UTC)</h2>
+            <div class="status-row">
+                <span class="status-label">System</span>
+                <span class="status-value" id="clock-system">--</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">NTP</span>
+                <span class="status-value"><span id="clock-ntp">--</span> <span id="clock-ntp-diff" class="badge badge-gray" style="display:none;"></span></span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">GPS</span>
+                <span class="status-value"><span id="clock-gps">--</span> <span id="clock-gps-diff" class="badge badge-gray" style="display:none;"></span></span>
+            </div>
+            <div id="clock-note" class="device-desc" style="margin-top:0.5rem;"></div>
+            <div class="btn-group">
+                <button class="btn btn-blue" id="clock-set-ntp" onclick="clockAction(this, 'set', { source: 'ntp' })">Set System from NTP</button>
+                <button class="btn btn-blue" id="clock-set-gps" onclick="clockAction(this, 'set', { source: 'gps' })">Set System from GPS</button>
+                <button class="btn" onclick="clockAction(this, 'check')">Check NTP Now</button>
+            </div>
+            <div class="btn-group" style="align-items:center;">
+                <label class="device-desc" for="clock-automatic">Set automatically from</label>
+                <select id="clock-automatic" onchange="saveClock()">
+                    <option value="off">nothing (off)</option>
+                    <option value="ntp">NTP</option>
+                    <option value="gps">GPS</option>
+                    <option value="ntp or gps">NTP, or GPS without a network</option>
+                </select>
+                <label class="device-desc" for="clock-server">NTP server</label>
+                <input type="text" id="clock-server" class="text-input" maxlength="253" spellcheck="false" autocapitalize="off" onchange="saveClock()">
+            </div>
+        </div>
+
         <!-- Status + Controls -->
         <div class="grid-2">
             <div class="card">

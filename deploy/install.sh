@@ -1,7 +1,8 @@
 #!/bin/bash
 # Installs gpsd Manager as a service that starts at boot. Safe to run again after an update.
 #   bash deploy/install.sh [python]     python: the one to use, 3.10 or newer, with requirements.txt installed
-# Changes outside this folder: /etc/systemd/system/gpsd-manager.service and /etc/sudoers.d/gpsd-manager.
+# Changes outside this folder: /etc/systemd/system/gpsd-manager.service, /etc/sudoers.d/gpsd-manager and
+# /usr/local/sbin/gpsd-manager-set-clock, which sets the clock when that is asked for on the page.
 # Existing ones that differ are kept in /var/backups/gpsd-manager/.
 set -euo pipefail
 APP=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,6 +41,8 @@ put() {  # source, target, mode
     fi
     sudo install -m "$3" -o root -g root "$1" "$2"
 }
+tr -d '\r' < "$APP/deploy/set-clock.py" > "$TMP/set-clock"
+put "$TMP/set-clock" /usr/local/sbin/gpsd-manager-set-clock 755
 put "$TMP/sudoers" /etc/sudoers.d/gpsd-manager 440
 put "$TMP/service" /etc/systemd/system/gpsd-manager.service 644
 sudo systemctl daemon-reload

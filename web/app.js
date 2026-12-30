@@ -183,6 +183,92 @@ async function refreshHealth() {
 }
 
 // ---------------------------------------------------------------------------
+// Clocks
+// ---------------------------------------------------------------------------
+let clockData = null;
+let clockReceived = 0;  // performance.now(): this computer's own clock plays no part
+
+async function refreshClock() {
+    const asked = performance.now();
+    try {
+        clockData = await api('GET', 'clock');
+        clockReceived = (asked + performance.now()) / 2;
+    } catch (e) {
+        clockData = null;
+    }
+    renderClock();
+}
+
+function fmtDifference(seconds) {
+    const s = Math.abs(seconds);
+    const [value, unit] = s < 120 ? [s, 's'] : s < 7200 ? [s / 60, 'min'] : s < 172800 ? [s / 3600, 'h'] : [s / 86400, 'days'];
+    return s < 0.5 ? 'agrees with system' : `system ${value.toFixed(1)} ${unit} ${seconds > 0 ? 'behind' : 'ahead'}`;
+}
+
+function renderClock() {
+    const d = clockData;
+    const passed = (performance.now() - clockReceived) / 1000;
+    const show = unix => new Date((unix + passed) * 1000).toISOString().slice(0, 19).replace('T', ' ');
+    setText('clock-system', d ? show(d.system) : '--');
+    for (const name of ['ntp', 'gps']) {
+        const source = d ? d[name] : {};
+        const known = (source.unix ?? null) !== null;
+        setText('clock-' + name, known ? show(source.unix) : name === 'ntp' && source.error ? 'server does not answer' : '--');
+        const badge = document.getElementById(`clock-${name}-diff`);
+        badge.style.display = known ? '' : 'none';
+        if (known) {
+            badge.textContent = fmtDifference(source.minus_system_s);
+            badge.className = 'badge ' + (Math.abs(source.minus_system_s) < 0.5 ? 'badge-green' : 'badge-yellow');
+        }
+    }
+    if (!d) {
+        setText('clock-note', 'gpsd Manager does not answer.');
+        return;
+    }
+    const free = d.can_set && !d.follows;
+    document.getElementById('clock-set-ntp').disabled = !free;
+    document.getElementById('clock-set-gps').disabled = !free || !d.gps.trusted;
+    const notes = [];
+    if (d.follows) notes.push(`The system already sets its clock from ${d.follows === 'network' ? 'the network' : 'the GPS'}.`);
+    else if (!d.can_set) notes.push('To set the clock from here, run bash deploy/install.sh (Linux only).');
+    if (d.gps.trusted === false) notes.push('The date from the GPS may be off by whole weeks.');
+    if (d.ntp.unix !== null && d.gps.unix !== null && Math.abs(d.ntp.unix - d.gps.unix) > 2) notes.push('NTP and GPS disagree.');
+    if (d.last_set) notes.push(`Last set from ${d.last_set.source.toUpperCase()} at ${new Date(d.last_set.unix * 1000).toISOString().slice(0, 19).replace('T', ' ')}, changed by ${d.last_set.change_s.toFixed(2)} s.`);
+    if (d.error) notes.push(d.error);
+    setText('clock-note', notes.join(' '));
+    for (const [id, value] of [['clock-automatic', d.automatic], ['clock-server', d.ntp.server]]) {
+        const el = document.getElementById(id);
+        if (document.activeElement !== el) el.value = value;
+    }
+}
+
+async function clockAction(btn, action, body) {
+    btn.disabled = true;
+    try {
+        const data = await api('POST', 'clock/' + action, body);
+        toast(data.message, data.success ? 'success' : 'error');
+    } catch (e) {
+        toast('gpsd Manager does not answer', 'error');
+    } finally {
+        btn.disabled = false;
+    }
+    refreshClock();
+}
+
+async function saveClock() {
+    const automatic = document.getElementById('clock-automatic'), server = document.getElementById('clock-server');
+    const body = { automatic: automatic.value, server: server.value.trim() };
+    automatic.blur();
+    try {
+        const data = await api('POST', 'clock/config', body);
+        toast(data.message, data.success ? 'success' : 'error');
+    } catch (e) {
+        toast('gpsd Manager does not answer', 'error');
+    }
+    refreshClock();
+}
+
+// ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
 async function loadOptions() {
@@ -1310,6 +1396,7 @@ async function init() {
     configuredDevices = startup.configured_devices || [];
     checkStartup();
     refreshHealth();
+    refreshClock();
     refreshStatus();
     loadOptions();
     scanDevices();
@@ -1329,6 +1416,8 @@ async function init() {
 init();
 
 setInterval(refreshHealth, 5000);
+setInterval(refreshClock, 5000);
+setInterval(() => { if (clockData) renderClock(); }, 1000);
 setInterval(refreshStatus, 15000);
 setInterval(refreshMCodeStatus, 15000);
 setInterval(tickStaleness, 1000);

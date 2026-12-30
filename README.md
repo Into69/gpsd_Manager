@@ -5,6 +5,7 @@ A web-based management interface for a local [gpsd](https://gpsd.io/) instance, 
 ## Features
 
 - **Health** - One sentence on whether everything works and what to do if not, also at `/api/health`
+- **Clocks** - Compares the system clock with an NTP server and the GPS, and sets it from either
 - **Service Control** - Start, stop, and restart gpsd via systemctl
 - **Live GPS Data** - Real-time position, altitude, speed, heading, satellite count, SNR, and DOP values (updates every second)
 - **Receiver Recognition** - Listens on the free serial ports and tells MCODE, GPS Print, u-blox and NMEA apart
@@ -50,9 +51,17 @@ Open the displayed URL (default: `http://0.0.0.0:8000`) in a browser.
 bash deploy/install.sh
 ```
 
-Run it as your normal user, with the packages of `requirements.txt` installed (in `.venv`, for example). It adds a systemd service and a sudo rule that allows starting, stopping, restarting and checking gpsd and writing `/etc/default/gpsd`, and nothing else. Existing files that differ are kept in `/var/backups/gpsd-manager/`. The log: `journalctl -u gpsd-manager`.
+Run it as your normal user, with the packages of `requirements.txt` installed (in `.venv`, for example). It adds a systemd service and a sudo rule that allows starting, stopping, restarting and checking gpsd, writing `/etc/default/gpsd` and setting the clock, and nothing else. Existing files that differ are kept in `/var/backups/gpsd-manager/`. The log: `journalctl -u gpsd-manager`.
 
-### Setting the computer's clock from GPS (Linux, optional)
+### Clocks
+
+The card *Clocks* shows the system clock, the time of an NTP server and the GPS time, all in UTC. The server (`pool.ntp.org`, can be changed) is asked every 15 minutes, or every 2 minutes while it does not answer.
+
+On Linux, after `deploy/install.sh`, the system clock can be set from either, once with the buttons or automatically. Automatic setting acts when the clock is off by more than 0.5 s; *NTP, or GPS without a network* suits a computer that is not always connected. GPS time is good to a few tenths of a second, and is not used while its date is uncertain. A battery clock is set as well.
+
+If the system already keeps its clock from the network (systemd-timesyncd, chrony) or through chrony from the GPS, gpsd Manager leaves it alone. Its own setting makes chrony unnecessary for most uses.
+
+### Setting the clock from GPS with chrony (Linux, optional)
 
 ```bash
 bash deploy/clock-from-gps.sh on      # off undoes it, status shows chrony's sources
@@ -179,6 +188,7 @@ average.py           - Average position
 detect.py            - Recognises receivers
 terminal.py          - The terminal for the serial port
 health.py            - The health summary
+system_clock.py      - Compares and sets the system clock
 storage.py           - Where settings and data are kept
 deploy/              - systemd service, sudo rule, chrony settings and install scripts
 tests/               - Tests: pip install pytest, then run pytest

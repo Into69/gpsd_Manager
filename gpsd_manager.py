@@ -29,9 +29,10 @@ import health
 from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
+from system_clock import SystemClock
 from terminal import LINE_ENDS, SerialTerminal, check_command
 
-__version__ = "1.2.0"  # shown in the title bar: raise it with every release
+__version__ = "1.3.0"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -820,6 +821,10 @@ class MCODEConverterManager:
                 continue
             elif "data" in state:
                 gps_stream.receiver.receive(state["data"])
+                info = state["data"].get("time") or {}
+                utc = parse_utc(info.get("utc"))
+                if utc and info.get("source") == "receiver":  # not the computer's own clock
+                    system_clock.add_gps(utc.timestamp(), bool(info.get("trusted")), converter=True)
                 self._data_since = self._data_since or time.monotonic()
             else:
                 self.converter_state = state
@@ -1276,6 +1281,8 @@ class GpsdStream:
             if data.get("mode", 0) >= 2:
                 self.last_fix_at = self.last_data_at
             utc = parse_utc(data.get("time"))
+            if utc and data.get("mode", 0) >= 2 and data.get("device") != CONVERTER_DEVICE:
+                system_clock.add_gps(utc.timestamp(), True, converter=False)
             self._tpv_time = {
                 **describe(utc.timestamp(), "gpsd"), "week_source": None, "trusted": None,
                 "clock_minus_gps_s": round(time.time() - utc.timestamp(), 2),
@@ -1362,6 +1369,7 @@ class GpsdStream:
 
 manager = GpsdManager()
 serial_terminal = SerialTerminal()
+system_clock = SystemClock()
 converter_manager = MCODEConverterManager()
 gps_stream = GpsdStream()
 position_average = PositionAverage()
@@ -1521,9 +1529,11 @@ async def lifespan(app: FastAPI):
     await gps_stream.start()
     network_time_task = asyncio.create_task(gps_stream.watch_network_time())
     average_task = asyncio.create_task(feed_average())
+    system_clock.start()
     yield
     network_time_task.cancel()
     average_task.cancel()
+    system_clock.stop()
     await gps_stream.stop()
     await asyncio.to_thread(converter_manager.shutdown)
     await asyncio.to_thread(serial_terminal.close)
@@ -1741,6 +1751,38 @@ def api_converter_raw():
 def _is_json(request: Request) -> bool:
     """Another website can make a browser send anything here but this type."""
     return request.headers.get("content-type", "").split(";")[0].strip().lower() == "application/json"
+
+
+@app.get("/api/clock")
+def api_clock():
+    """The system clock, NTP and GPS time at this moment, as Unix time."""
+    return system_clock.status()
+
+
+@app.post("/api/clock/check")
+def api_clock_check():
+    """Ask the NTP server now."""
+    ok, msg = system_clock.check_ntp()
+    return {"success": ok, "message": msg}
+
+
+@app.post("/api/clock/set")
+async def api_clock_set(request: Request):
+    """Set the system clock once, from {"source": "ntp"} or "gps"."""
+    if not _is_json(request):
+        return {"success": False, "message": "Send this as application/json"}
+    ok, msg = await asyncio.to_thread(system_clock.set_from, (await request.json()).get("source"))
+    return {"success": ok, "message": msg}
+
+
+@app.post("/api/clock/config")
+async def api_clock_config(request: Request):
+    """The NTP server, and what sets the clock by itself: "off", "ntp", "gps" or "ntp or gps"."""
+    if not _is_json(request):
+        return {"success": False, "message": "Send this as application/json"}
+    body = await request.json()
+    ok, msg = await asyncio.to_thread(system_clock.configure, body.get("server"), body.get("automatic"))
+    return {"success": ok, "message": msg}
 
 
 @app.get("/api/terminal")

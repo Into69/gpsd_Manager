@@ -483,6 +483,13 @@ select option { background: var(--surface); color: var(--text); }
     white-space: pre-wrap;
     word-break: break-word;
 }
+.text-input {
+    padding: 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface2);
+    color: var(--text);
+}
 #terminal-input {
     flex: 1;
     min-width: 12rem;
