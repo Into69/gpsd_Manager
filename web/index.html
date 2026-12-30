@@ -108,6 +108,7 @@
             <a class="card card-link" href="#receiver">
                 <div class="card-head"><h2>Receiver</h2></div>
                 <dl class="rows">
+                    {{ row('Position from', 'source') }}
                     <div class="row"><dt>Custom receiver</dt><dd data-v="receiver-badge">--</dd></div>
                     <div class="row"><dt>gpsd</dt><dd data-v="service-badge">--</dd></div>
                 </dl>
@@ -138,7 +139,7 @@
         <div class="page-head">
             <h2>Satellites</h2>
             <div class="menu">
-                <button class="btn" data-menu aria-haspopup="true" aria-expanded="false">u-blox tools {{ icon('down') }}</button>
+                <button class="btn" id="ublox-btn" data-menu aria-haspopup="true" aria-expanded="false">u-blox tools {{ icon('down') }}</button>
                 <div class="menu-list menu-end menu-wide" role="menu" hidden>
                     <button role="menuitem" data-do="enableSatReporting">Report satellites<small>Switches on the standard NMEA messages and saves that in the receiver</small></button>
                     <hr>
@@ -343,10 +344,11 @@
         <div class="grid-2">
             <div class="card">
                 <div class="card-head"><h2>Devices</h2><span class="grow"></span><button class="btn btn-small btn-quiet" data-do="scanDevices">{{ icon('refresh') }} Scan</button></div>
-                <p class="hint">Receivers that gpsd reads itself. A custom receiver is set up on its <a href="#receiver">own page</a>.</p>
+                <p class="hint">What gpsd reads from: receivers on this computer and other gpsd servers. A custom receiver is set up on its <a href="#receiver">own page</a>.</p>
                 <ul class="list" id="available-devices"><li class="hint">Searching…</li></ul>
                 <div class="actions">
                     <button class="btn btn-primary" data-do="applyDevices">Apply selection</button>
+                    <button class="btn" data-do="openServer">Add gpsd server…</button>
                     <button class="btn" id="clear-devices-btn" data-do="clearDevices" hidden>Clear all…</button>
                 </div>
                 <h3>In use by gpsd</h3>
@@ -383,6 +385,22 @@
         <button class="btn" data-do="closeDialog">Close</button>
         <button class="btn btn-primary" id="detect-btn" data-do="findReceivers">Search again</button>
     </div>
+</dialog>
+
+<dialog id="server" aria-labelledby="server-title">
+    <form id="server-form">
+        <div class="dialog-head"><h2 id="server-title">Add gpsd server</h2><button class="btn-icon" type="button" data-do="closeDialog" aria-label="Close">{{ icon('close') }}</button></div>
+        <p class="hint">gpsd then takes the position from a gpsd on another computer. That one must listen on the network (its option -G).</p>
+        <div class="form-grid server-grid">
+            <label class="field"><span>Name or address</span><input type="text" id="server-host" placeholder="192.0.2.10" maxlength="253" spellcheck="false" autocapitalize="off" autocomplete="off" required></label>
+            <label class="field"><span>Port</span><input type="number" id="server-port" value="2947" min="1" max="65535" required></label>
+        </div>
+        <p id="server-result" class="hint" role="status"></p>
+        <div class="actions end">
+            <button class="btn" type="button" id="server-test" data-do="testServer">Test</button>
+            <button class="btn btn-primary" type="submit">Add</button>
+        </div>
+    </form>
 </dialog>
 
 <dialog id="confirm" aria-labelledby="confirm-title">

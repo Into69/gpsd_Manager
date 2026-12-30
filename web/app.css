@@ -247,6 +247,7 @@ ul.error-list:not(.card) { margin-top: 0.75rem; }
 .field { display: grid; gap: 0.25rem; margin-top: 0.75rem; min-width: 0; }
 .field > span { font-size: 0.8125rem; color: var(--dim); }
 .form-grid { display: grid; grid-template-columns: 2fr 1fr 1.5fr; gap: 0 1rem; }
+.server-grid { grid-template-columns: 3fr 1fr; }
 input[type="text"], input[type="number"], select {
     min-height: 2.25rem;
     width: 100%;

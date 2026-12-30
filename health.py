@@ -6,12 +6,13 @@ LINE_MAX_AGE_S = 5.0  # a set arrives every second
 FIX_MAX_AGE_S = 5.0
 
 
-def summarise(converter: dict, gps: dict, gpsd_state: str | None, line_age_s: float | None) -> dict:
+def summarise(converter: dict, gps: dict, gpsd_state: str | None, line_age_s: float | None,
+              servers: list[dict] | tuple = ()) -> dict:
     """The checks, and one sentence about the first thing that is wrong and what to do.
 
     converter: MCODEConverterManager.get_status(), gps: GpsdStream.snapshot(),
-    gpsd_state: as systemd says, None where gpsd is not managed (Windows). A check that does not
-    apply is None.
+    gpsd_state: as systemd says, None where gpsd is not managed (Windows),
+    servers: RemoteWatch.states(). A check that does not apply is None.
     """
     mode = converter["wanted"]  # "serial", "manual" or None for a receiver that gpsd reads itself
     parsed, gps_time = gps.get("receiver") or {}, gps["gps_time"]
@@ -31,11 +32,11 @@ def summarise(converter: dict, gps: dict, gpsd_state: str | None, line_age_s: fl
         "gpsd_running": gpsd_state == "active" if managed else None,
         "gpsd_receiving": gpsd_fix if managed else None,
     }
-    status, message = _verdict(mode, converter, checks, gps_time, line_age_s)
+    status, message = _verdict(mode, converter, checks, gps_time, line_age_s, servers)
     return {"status": status, "message": message, "mode": mode, **checks}
 
 
-def _verdict(mode, converter, checks, gps_time, line_age_s) -> tuple[str, str]:
+def _verdict(mode, converter, checks, gps_time, line_age_s, servers) -> tuple[str, str]:
     """ "ok", "warning" (usable with a limit) or "error" (no position or time), and the sentence."""
     if mode and not converter["running"]:
         reason = f" ({converter['errors'][-1]})" if converter["errors"] else ""
@@ -50,6 +51,16 @@ def _verdict(mode, converter, checks, gps_time, line_age_s) -> tuple[str, str]:
         return "error", "The receiver does not answer. Check its cable and power, and the chosen port."
     if mode == "serial" and (line_age_s is None or line_age_s > LINE_MAX_AGE_S):
         return "error", "The receiver has stopped sending. Unplug it and plug it in again."
+    if mode is None and not checks["receiver_connected"]:
+        for server in servers:
+            name = server["source"].removeprefix("gpsd://")
+            if server["state"] == "unreachable":
+                return "error", (f"The gpsd server {name} cannot be reached ({server['error']}). Check that it is on, listens on "
+                                 "the network (gpsd option -G) and is not blocked by a firewall. gpsd connects again by itself.")
+            if server["state"] == "silent":
+                return "error", f"The gpsd server {name} answers but has no data. Check the receiver there."
+            if server["state"] == "connecting" and checks["gpsd_running"] is not False:
+                return "warning", f"gpsd is being connected to the gpsd server {name} again. This can take a minute."
     if checks["gpsd_running"] is False:
         return "error", "gpsd is not running. Click Start on the page gpsd."
     if mode is None and not checks["receiver_connected"]:

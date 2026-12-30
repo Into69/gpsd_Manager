@@ -11,6 +11,7 @@ A web-based management interface for a local [gpsd](https://gpsd.io/) instance, 
 - **Live GPS Data** - Real-time position, altitude, speed, heading, satellite count, SNR, and DOP values (updates every second)
 - **Receiver Recognition** - Listens on the free serial ports and tells MCODE, GPS Print, u-blox and NMEA apart
 - **Device Management** - Scan for available serial/USB GPS devices and configure them as sources
+- **Other gpsd Servers** - Lets the local gpsd take its position from a gpsd on another computer, and reconnects it
 - **Options** - Toggle gpsd flags (`-n`, `-N`, `-G`, `-b`) with support for combined flags (e.g. `-Gn`)
 - **Config Persistence** - Save options and devices to `/etc/default/gpsd`
 - **MCODE to NMEA Converter** - Support for proprietary GPS receivers that output MCODE format; automatically converts to NMEA for gpsd consumption
@@ -73,6 +74,12 @@ It installs chrony, which prefers network time and uses the GPS when there is no
 ## Configuration
 
 The app reads and writes gpsd configuration from `/etc/default/gpsd`. Writing to this file requires appropriate permissions (root or passwordless sudo).
+
+## Another gpsd Server as the Source
+
+*Add gpsd server…* on the page *gpsd* makes the local gpsd read from a gpsd on another computer (`gpsd://server:2947` in `DEVICES`). That one must listen on the network (its option `-G`).
+
+gpsd itself (measured with 3.22 and 3.25) ends if the server does not answer when it starts, and never connects again after it was lost. gpsd Manager therefore asks the server when no data arrive for 10 seconds, and restarts the local gpsd once the server has data. It does not if you have stopped gpsd.
 
 ## MCODE to NMEA Converter
 
@@ -187,6 +194,7 @@ mcode_converter.py   - MCODE to NMEA converter (runs as subprocess)
 gps_time.py          - UTC from the GPS time of week
 average.py           - Average position
 detect.py            - Recognises receivers
+remote_gpsd.py       - Other gpsd servers as a source
 terminal.py          - The terminal for the serial port
 health.py            - The health summary
 system_clock.py      - Compares and sets the system clock

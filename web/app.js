@@ -194,6 +194,7 @@ const ACTIONS = {
     scanMCodePorts: () => scanMCodePorts(), refreshMCodeStatus: () => refreshMCodeStatus(), startMCodeConverter, stopMCodeConverter,
     addConverterToGpsd, toggleTerminalPort, clearTerminal, clearManualPosition, fillCurrent, toggleAverage, useAverage,
     checkNtp, setClock, serviceAction, refreshStatus: () => refreshStatus(), scanDevices: () => scanDevices(), applyDevices, clearDevices,
+    openServer, testServer,
     refreshLogs: () => refreshLogs(), copyLog: () => copyText($('log-output').textContent),
     converterChanged: () => updateStartButton(), renderTerminal: () => renderTerminal(), saveClock, toggleOption,
 };
@@ -235,6 +236,7 @@ function listen() {
     $('terminal-form').addEventListener('submit', sendTerminal);
     $('terminal-input').addEventListener('keydown', terminalKey);
     $('manual-form').addEventListener('submit', setManualPosition);
+    $('server-form').addEventListener('submit', addServer);
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +354,10 @@ function renderGps(data) {
     showBadge('fix-badge', fixes[data.fix] || 'red', data.fix + (data.status ? ', ' + data.status : ''));
     show('lat', fmt(data.lat, '', 7) + (known(data.lat) ? '°' : ''));
     show('lon', fmt(data.lon, '', 7) + (known(data.lon) ? '°' : ''));
+    show('source', sourceName(data.source, data.server_device));
+    const remote = isServer(data.source || '');  // the commands do not travel to the other computer
+    $('ublox-btn').disabled = remote;
+    $('ublox-btn').title = remote ? 'Use this on the computer that the receiver is connected to' : '';
     const mgrs = data.receiver?.mgrs;
     $('mgrs-box').hidden = !mgrs;
     show('mgrs', mgrs || '--');
@@ -585,7 +591,16 @@ async function saveClock(field) {
 // ---------------------------------------------------------------------------
 // gpsd: service, options, devices, log
 // ---------------------------------------------------------------------------
+const CONVERTER = 'tcp://127.0.0.1:2948';
 let configuredDevices = [];
+const isServer = path => path.startsWith('gpsd://');
+
+function sourceName(path, device) {
+    if (!path) return '--';
+    if (path === CONVERTER) return converterWanted ? 'the custom receiver' : path;
+    return isServer(path) ? `gpsd server ${path.slice(7)}${device ? `, there ${device}` : ''}` : path;
+}
+
 const RESTART = { label: 'Restart gpsd', run: () => serviceAction(null, 'restart') };
 
 async function refreshStatus() {
@@ -603,7 +618,14 @@ async function refreshStatus() {
     show('st-path', data.gpsd_path || '--');
     showBadge('st-perms', data.has_permissions ? 'green' : 'yellow', data.has_permissions ? 'OK' : 'Limited');
 
+    configuredDevices = data.configured || [];
     const active = new Set(data.devices || []);
+    servers = Object.fromEntries((data.servers || []).map(s => [s.source, s]));
+    for (const [source, s] of Object.entries(servers)) {
+        if (s.state === 'receiving') active.add(source);
+        else active.delete(source);  // gpsd still lists a server that it has lost
+    }
+    renderServerStates();
     const all = [...new Set([...configuredDevices, ...active])].sort();
     $('active-devices').innerHTML = all.map(d =>
         `<li><span class="path grow">${escapeHtml(d)}</span><span class="badge ${active.has(d) ? 'green' : 'red'}">${active.has(d) ? 'Active' : 'Inactive'}</span></li>`).join('')
@@ -611,16 +633,25 @@ async function refreshStatus() {
     const errors = data.errors || [];
     $('errors-list').hidden = !errors.length;
     $('errors-list').innerHTML = errors.map(e => `<li>${escapeHtml(e)}</li>`).join('');
-    try {
-        configuredDevices = (await api('POST', 'devices/rescan')).active || [];
-    } catch (e) { /* the next time */ }
+}
+
+let servers = {};
+
+function renderServerStates() {
+    const texts = {
+        receiving: 'receiving', connecting: 'being connected again', silent: 'answers, but has no data',
+        unreachable: 'cannot be reached, tried again by itself', stopped: 'has data, but gpsd is stopped here',
+    };
+    document.querySelectorAll('[data-server]').forEach(el => {
+        const s = servers[el.dataset.server];
+        el.textContent = 'gpsd server' + (s ? `: ${texts[s.state]}${s.error ? ` (${s.error})` : ''}` : '');
+    });
 }
 
 async function serviceAction(btn, action) {
     if (action === 'stop' && !await confirmDialog('Stop gpsd?', 'All programs that use gpsd get no position until you start it again.', 'Stop gpsd', true)) return;
     await busy(btn?.closest('.menu-list') ? null : btn, () => send(action));
     setTimeout(async () => {
-        if (action === 'restart') configuredDevices = [];
         await refreshStatus();
         if (action === 'restart') scanDevices();
         if (isOpen('gpsd')) refreshLogs();
@@ -642,12 +673,18 @@ async function toggleOption(box) {
 
 async function scanDevices() {
     const list = $('available-devices');
-    if (!configuredDevices.length) configuredDevices = (await api('GET', 'startup')).configured_devices || [];
-    const devices = (await api('GET', 'devices')).devices || [];
+    const data = await api('GET', 'devices');
+    configuredDevices = data.configured || [];
+    const found = data.devices || [];
+    // Also what is configured but not found here: network sources, and receivers that are unplugged
+    const devices = [...found, ...configuredDevices.filter(path => !found.some(d => d.path === path)).map(path => ({
+        path, description: path === CONVERTER ? 'The custom receiver, through the converter' : path.startsWith('/') ? 'Not connected' : 'Network source',
+    }))];
     list.innerHTML = devices.map(d => `
         <li><label><input type="checkbox" class="device-checkbox" value="${escapeHtml(d.path)}" ${configuredDevices.includes(d.path) ? 'checked' : ''}>
-            <span><span class="path">${escapeHtml(d.path)}</span><br><span class="hint">${escapeHtml(d.description || d.type)}</span></span></label></li>`).join('')
-        || '<li class="hint">No serial devices found</li>';
+            <span><span class="path">${escapeHtml(d.path)}</span><br><span class="hint"${isServer(d.path) ? ` data-server="${escapeHtml(d.path)}"` : ''}>${escapeHtml(d.description || d.type)}</span></span></label></li>`).join('')
+        || '<li class="hint">No receiver found on this computer</li>';
+    renderServerStates();
 }
 
 async function applyDevices() {
@@ -657,6 +694,37 @@ async function applyDevices() {
         return;
     }
     await send('devices', { devices }, RESTART);
+}
+
+function openServer() {
+    $('server-result').textContent = '';
+    $('server').showModal();
+}
+
+function serverSource() {
+    const host = $('server-host').value.trim().replace(/^gpsd:\/\//, '');
+    return `gpsd://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${$('server-port').value}`;
+}
+
+async function testServer(btn) {
+    if (!$('server-form').reportValidity()) return;
+    $('server-result').textContent = 'Asking…';
+    try {
+        const data = await busy(btn, () => api('POST', 'servers/test', { source: serverSource() }));
+        $('server-result').textContent = data.message + (data.devices?.length ? `. Its receivers: ${data.devices.join(', ')}` : '');
+    } catch (e) {
+        $('server-result').textContent = 'gpsd Manager does not answer';
+    }
+}
+
+async function addServer(event) {
+    event.preventDefault();
+    const { configured } = await api('GET', 'devices');  // not what is ticked but not applied
+    const data = await busy(event.submitter, () => send('devices', { devices: [...new Set([...configured, serverSource()])] }, RESTART));
+    if (!data?.success) return;
+    $('server').close();
+    await scanDevices();
+    refreshStatus();
 }
 
 async function clearDevices() {

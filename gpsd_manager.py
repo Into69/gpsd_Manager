@@ -26,13 +26,14 @@ from fastapi.templating import Jinja2Templates
 
 import detect
 import health
+import remote_gpsd
 from average import PositionAverage
 from gps_time import describe, network_time_synced, parse_utc
 from storage import config_dir, debug_file, read_json, take_over, write_json
 from system_clock import SystemClock
 from terminal import LINE_ENDS, SerialTerminal, check_command
 
-__version__ = "1.4.1"  # shown in the title bar: raise it with every release
+__version__ = "1.5.0"  # shown in the title bar: raise it with every release
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
@@ -69,6 +70,8 @@ def check_devices(devices) -> str | None:
     for device in devices:
         if not isinstance(device, str) or not DEVICE_NAME.fullmatch(device) or ".." in device:
             return f"Not a valid device: {str(device)[:100]!r}"
+        if device.startswith(remote_gpsd.SCHEME) and (problem := remote_gpsd.check_source(device)):
+            return problem
     return None
 
 
@@ -79,6 +82,8 @@ class GpsdStatus:
     pid: int | None = None
     version: str | None = None
     devices: list[str] = field(default_factory=list)
+    configured: list[str] = field(default_factory=list)
+    servers: list[dict] = field(default_factory=list)  # other gpsd servers that it reads from
     errors: list[str] = field(default_factory=list)
     options: dict = field(default_factory=dict)
     has_permissions: bool = False
@@ -265,6 +270,7 @@ class GpsdManager:
                     status.pid = int(match.group(1))
 
         status.devices = self._get_active_devices()
+        status.configured = self.get_configured_devices()
         status.options = self.options
         status.errors = list(self.errors)
         return status
@@ -288,7 +294,9 @@ class GpsdManager:
                             devices.add(path)
                 except json.JSONDecodeError:
                     continue
-        return sorted(devices)
+        # Named as configured, which may be with or without the device on another server
+        names = {remote_gpsd.split_device(path)[0]: path for path in self.get_configured_devices()}
+        return sorted({names.get(source, source) for source in (remote_gpsd.split_device(path)[0] for path in devices)})
 
     def discover_devices(self) -> list[dict]:
         """Discover available serial/USB GPS devices on the system."""
@@ -1185,6 +1193,8 @@ class GpsdStream:
         self.last_fix_at: float = 0.0
         self.receiver = ReceiverData()
         self.converter_seen_at: float = 0.0  # when gpsd last reported data of the converter
+        self.source: str | None = None  # the device of the last position report
+        self.source_seen: dict[str, float] = {}  # when gpsd last passed on data, for each source as configured
         self.devices: set[str] = set()  # that gpsd has open, also those it found by itself
         self.network_synced: bool | None = None
         self._tpv_time: dict | None = None  # time from gpsd, for receivers without the converter
@@ -1273,7 +1283,10 @@ class GpsdStream:
 
     def _handle_message(self, data: dict):
         cls = data.get("class")
+        if cls in ("TPV", "SKY") and data.get("device"):
+            self.source_seen[remote_gpsd.split_device(data["device"])[0]] = time.monotonic()
         if cls == "TPV":
+            self.source = data.get("device")
             GpsdManager._parse_tpv(data, self.state)
             self.last_data_at = time.monotonic()
             if data.get("device") == CONVERTER_DEVICE:
@@ -1282,7 +1295,9 @@ class GpsdStream:
                 self.last_fix_at = self.last_data_at
             utc = parse_utc(data.get("time"))
             if utc and data.get("mode", 0) >= 2 and data.get("device") != CONVERTER_DEVICE:
-                system_clock.add_gps(utc.timestamp(), True, converter=False)
+                # The converter on another computer may have the week from the clock there
+                trusted = remote_gpsd.split_device(data.get("device") or "")[1] != CONVERTER_DEVICE
+                system_clock.add_gps(utc.timestamp(), trusted, converter=False)
             self._tpv_time = {
                 **describe(utc.timestamp(), "gpsd"), "week_source": None, "trusted": None,
                 "clock_minus_gps_s": round(time.time() - utc.timestamp(), 2),
@@ -1329,8 +1344,11 @@ class GpsdStream:
         state = dict(self.state)
         if parsed and parsed.get("speed_ms") is None:
             state["speed"] = state["eps"] = None  # gpsd turns an unknown speed into 0
+        source, server_device = remote_gpsd.split_device(self.source or "")
         return {
             "connected": self.connected,
+            "source": source or None,
+            "server_device": server_device,  # the device there, if the source is another gpsd server
             "error": self.error,
             "data_age_s": age,
             "fix_age_s": (now - self.last_fix_at) if self.last_fix_at else None,
@@ -1373,6 +1391,9 @@ system_clock = SystemClock()
 converter_manager = MCODEConverterManager()
 gps_stream = GpsdStream()
 position_average = PositionAverage()
+remote_watch = remote_gpsd.RemoteWatch(
+    lambda: manager.get_configured_devices(), lambda source: gps_stream.source_seen.get(remote_gpsd.split_device(source)[0]),
+    lambda: manager.service_state(), lambda: manager.restart())
 startup_report: dict = {}
 
 
@@ -1530,10 +1551,13 @@ async def lifespan(app: FastAPI):
     network_time_task = asyncio.create_task(gps_stream.watch_network_time())
     average_task = asyncio.create_task(feed_average())
     system_clock.start()
+    if IS_LINUX:
+        remote_watch.start()
     yield
     network_time_task.cancel()
     average_task.cancel()
     system_clock.stop()
+    remote_watch.stop()
     await gps_stream.stop()
     await asyncio.to_thread(converter_manager.shutdown)
     await asyncio.to_thread(serial_terminal.close)
@@ -1566,6 +1590,7 @@ async def api_startup():
 def api_status():
     """Get current gpsd status."""
     status = manager.get_status()
+    status.servers = remote_watch.states()
     return asdict(status)
 
 
@@ -1573,7 +1598,8 @@ def api_status():
 def api_health():
     """Whether everything works, and if not, what to do about it."""
     return health.summarise(converter_manager.get_status(), gps_stream.snapshot(),
-                            manager.service_state() if IS_LINUX else None, converter_manager.line_age_s())
+                            manager.service_state() if IS_LINUX else None, converter_manager.line_age_s(),
+                            remote_watch.states())
 
 
 @app.get("/api/gps")
@@ -1649,7 +1675,7 @@ def api_logs(lines: int = 100):
 def api_devices():
     """Discover available GPS devices."""
     devices = manager.discover_devices()
-    return {"devices": devices}
+    return {"devices": devices, "configured": manager.get_configured_devices()}
 
 
 @app.post("/api/devices")
@@ -1657,11 +1683,33 @@ async def api_set_devices(request: Request):
     """Set the GPS device paths."""
     body = await request.json()
     paths = body.get("devices", [])
-    problem = check_devices(paths)
+    problem = await asyncio.to_thread(check_devices, paths)
     if problem:
         return {"success": False, "message": problem}
     ok, msg = await asyncio.to_thread(manager.set_devices, paths)
     return {"success": ok, "message": msg}
+
+
+@app.post("/api/servers/test")
+async def api_test_server(request: Request):
+    """Ask another gpsd server, {"source": "gpsd://server:port"}, what it has. Changes nothing."""
+    if not _is_json(request):
+        return {"success": False, "message": "Send this as application/json"}
+    source = (await request.json()).get("source")
+    problem = "Not a valid gpsd server" if not isinstance(source, str) else \
+        await asyncio.to_thread(remote_gpsd.check_source, source)
+    if problem:
+        return {"success": False, "message": problem}
+    answer = await asyncio.to_thread(remote_gpsd.ask, source)
+    if not answer["answers"]:
+        message = f"The server cannot be used: {answer['error']}"
+    elif answer["fix"]:
+        message = f"gpsd {answer['version']} answers and has a position"
+    elif answer["data"]:
+        message = f"gpsd {answer['version']} answers, but its receiver has no position yet"
+    else:
+        message = f"gpsd {answer['version']} answers, but has no data. Check the receiver there"
+    return {"success": answer["answers"], "message": message, **answer}
 
 
 @app.post("/api/receivers/detect")
